@@ -1,0 +1,22 @@
+{
+  "task": "demo-lab",
+  "info": {
+    "scene": "lab",
+    "instruction": "Move the blue block into the marked square. Leave the red block in place."
+  },
+  "config": {"finalize_seconds": 120, "practice_seeds": [100], "wall_seconds": 900},
+  "observation": {
+    "phase": "practice",
+    "step_budget": {"limit": 1200, "used": 0, "remaining": 1200},
+    "robot_name": "demo_main",
+    "embodiment": "autobio-ur5e-2f85",
+    "control_dt_s": 0.04,
+    "joint_names": ["joint_a", "joint_b"],
+    "other_robots": {"demo_aux": {"embodiment": "autobio-ur5e-dexhand-pipette", "joint_names": ["joint_c"], "qpos": [0.12]}},
+    "action_types": {"joint": {"qpos": 2}, "demo_aux/joint": {"qpos": 1}}
+  },
+  "grant": {
+    "fields": ["description", "qpos", "qvel"],
+    "cameras": {"overhead": {"role": "overhead", "rgb": true}}
+  }
+}

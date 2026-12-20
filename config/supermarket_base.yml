@@ -1,0 +1,15 @@
+defaults: [exam_base.yml, _self_]
+
+environment: builtin:task_env
+
+tasks:
+  A1: {id: supermarket.A_get_drink, parents: []}
+  A2: {id: supermarket.A_sort_drinks, parents: []}
+  A3: {id: supermarket.A_restock_shelf, parents: []}
+  A4: {id: supermarket.A_transfer_crate, parents: []}
+  A5: {id: supermarket.A_scan_checkout, parents: []}
+  B1: {id: supermarket.B_get_drink, parents: [A1, A2]}
+  B2: {id: supermarket.B_rotate_shelf_stock, parents: [A3]}
+  B3: {id: supermarket.B_scan_inventory, parents: [A2, A3, A4, A5]}
+  C1: {id: supermarket.C_get_dated_product, parents: [B1, B2]}
+  C2: {id: supermarket.C_open_freezer_get_drink, parents: [B1, B3]}

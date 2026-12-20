@@ -1,0 +1,22 @@
+{
+  "task": "demo-kitchen",
+  "info": {
+    "scene": "kitchen",
+    "instruction": "Place the yellow mug on the tray with its handle facing the sink."
+  },
+  "config": {"finalize_seconds": 300, "exam_wall_seconds": 18000},
+  "observation": {
+    "embodiment": "aloha-agilex",
+    "phase": "exam",
+    "step_budget": {"limit": 2000, "used": 0, "remaining": 2000},
+    "robot_name": "demo_fixed",
+    "control_dt_s": 0.03333333333333333,
+    "joint_names": ["left_1", "left_2", "left_3", "right_1", "right_2", "right_3"],
+    "arm_frames": {"left": {"ee_link": "left_ee"}, "right": {"ee_link": "right_ee"}},
+    "action_types": {"joint": {"qpos": 6}}
+  },
+  "grant": {
+    "fields": ["description", "qpos", "arms"],
+    "cameras": {"head_camera": {"role": "head", "rgb": true, "depth": true, "calibration": true}}
+  }
+}

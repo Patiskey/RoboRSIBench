@@ -1,0 +1,15 @@
+AGENTS.md
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.cache/
+.venv/
+.env
+.vscode/
+/build/
+/dist/
+/runs/
+tests/
+test/

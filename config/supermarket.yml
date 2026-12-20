@@ -1,0 +1,29 @@
+defaults: [supermarket_base.yml, base_policy.yml, _self_]
+
+environment: builtin:task_env
+
+prompts:
+  system: >-
+    Use the public robot observations and the listed tools to solve the task.
+    Policies may use the host model gateway or their own model service.
+    Report each external model attempt through the evaluation interface.
+    For action submit qpos in observed joint_names order, with optional boolean valid_mask.
+    Use groups.joint with action_type qvel for velocity targets.
+    Available native types and widths are listed in action_types.
+    One row can be held for steps, or submit one row per Action step.
+    For a published <arm>_ee group, send values [x,y,z,qw,qx,qy,qz,opening] in the env frame
+    (ee_link, opening 0..1).
+    For a mobile base, action also accepts native groups.chassis with action_type twist
+    and body-frame velocities [vx,wz] in m/s and rad/s. The target persists until replaced or reset; send [0,0] to stop.
+    For done, reset or give_up use seed_mode (same or random).
+    For Playground finish report status and the supporting generation when applicable. Use only advertised tools.
+  task: "Mode: {mode}. Task: {instruction} Control-frame budget: {limit} per {scope}. Request step_budget in your observation to see used and remaining steps. {rules}"
+  finalize: Save learned files in the working directory, then submit with finish.
+  practice_rules: >-
+    Each control frame you submit and the robot executes consumes one step.
+    The simulation advances during thinking and observation reads without spending action steps.
+    Close an attempt with done, give_up, or reset to receive the current partial score and
+    restart with the same or a random seed. Reset preserves the remaining budget.
+    At the limit, actions stop and you have {finalize_seconds} seconds to submit your files.
+    Files in your working directory are passed to later tasks on this branch.
+    Call finish to submit your workspace.

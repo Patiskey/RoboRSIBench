@@ -1,0 +1,27 @@
+{
+  "task": "demo-retail",
+  "info": {
+    "scene": "supermarket",
+    "instruction": "Move the blue carton from the shelf to the checkout counter. Leave it upright.",
+    "resources": ["resources/carton.png"]
+  },
+  "config": {"finalize_seconds": 300, "practice_seeds": [100, 101]},
+  "observation": {
+    "embodiment": "aloha-agilex-mobile",
+    "phase": "practice",
+    "step_budget": {"limit": 6000, "used": 50, "remaining": 5950},
+    "robot_name": "demo_mobile",
+    "joint_names": ["left_1", "left_2", "left_3", "right_1", "right_2", "right_3"],
+    "control_dt_s": 0.03333333333333333,
+    "arm_frames": {"left": {"ee_link": "left_ee"}, "right": {"ee_link": "right_ee"}},
+    "action_types": {"joint": {"qpos": 6}, "chassis": {"twist": 2}}
+  },
+  "grant": {
+    "fields": ["description", "qpos", "arms", "chassis"],
+    "cameras": {
+      "head_camera": {"role": "head", "rgb": true},
+      "left_camera": {"role": "left_wrist", "rgb": true},
+      "right_camera": {"role": "right_wrist", "rgb": true}
+    }
+  }
+}

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roborsibench"
+version = "0.2.0"
+description = "RoboRSIBench evaluation for supermarket, kitchen and laboratory tasks"
+requires-python = ">=3.12"
+dependencies = ["roboevolve[benchmark]>=0.2,<0.3", "av>=15,<16"]
+
+[project.entry-points."roboevolve.benchmark"]
+"plugin.RoboRSIBench" = "plugin.RoboRSIBench"
+"plugin.RoboRSIBench.core.navigation" = "plugin.RoboRSIBench.core.navigation"
+
+[project.scripts]
+roborsibench = "plugin.RoboRSIBench.script.__main__:main"
+
+[tool.setuptools]
+package-dir = {"plugin.RoboRSIBench" = "."}
+include-package-data = false
+packages = ["plugin.RoboRSIBench", "plugin.RoboRSIBench.core", "plugin.RoboRSIBench.core.config", "plugin.RoboRSIBench.core.exam", "plugin.RoboRSIBench.core.interface", "plugin.RoboRSIBench.core.logger", "plugin.RoboRSIBench.core.navigation", "plugin.RoboRSIBench.core.prompts", "plugin.RoboRSIBench.core.workspace", "plugin.RoboRSIBench.policy", "plugin.RoboRSIBench.policy.base_policy", "plugin.RoboRSIBench.script"]
+
+[tool.setuptools.package-data]
+"plugin.RoboRSIBench" = ["core/navigation/LICENSE-RobotAgentBench.txt", "script/*.sh", "config/**/*.md", "config/**/*.yml", "config/**/*.json", "policy/base_policy/*.yml"]
