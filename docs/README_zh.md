@@ -1,0 +1,96 @@
+# RoboRSIBench
+
+[English](../README.md) · 简体中文
+
+用超市、厨房、实验室三个场景的 30 个任务评测机器人策略。建议先选任务、预览执行计划，再用 GPU 检查场景能否加载，确认无误后再使用模型预算。
+
+## 1. 从 RoboEvolve 开始
+
+按照 [RoboEvolve 安装教程](https://github.com/Scalelab-Evolve/RoboEvolve/blob/main/docs/README_zh.md)准备 Python 3.12、Isaac Sim、Isaac Lab、渲染器和[场景资产](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)。评测实验室任务前，请完成其中的物理引擎配置。
+
+下面的命令都在 **RoboEvolve 主仓根目录**的同一个 Bash 终端执行。主仓通过子模块固定配套的评测版本。如果你先单独下载了评测仓，请切换到主仓，使用下列命令安装配套版本。
+
+```bash
+git submodule update --init --recursive
+python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
+roborsibench --help
+```
+
+## 2. 选择任务并预览计划
+
+表格每列对应一个场景配置。以厨房为例，选择 `kitchen.yml` 和 `--target A1` 就会评测 `kitchen.A_place_ingredient`。直接使用仿真命令时，请填写完整的任务 ID。
+
+| 代号 | [超市](../config/supermarket.yml) | [厨房](../config/kitchen.yml) | [实验室](../config/lab.yml) |
+| --- | --- | --- | --- |
+| A1 | `supermarket.A_get_drink` | `kitchen.A_place_ingredient` | `lab.A_pick_designated_tube` |
+| A2 | `supermarket.A_sort_drinks` | `kitchen.A_hang_mug` | `lab.A_turn_tube_cap` |
+| A3 | `supermarket.A_restock_shelf` | `kitchen.A_retrieve_spice` | `lab.A_single_aspiration` |
+| A4 | `supermarket.A_transfer_crate` | `kitchen.A_carry_pot` | `lab.A_close_thermal_cycler` |
+| A5 | `supermarket.A_scan_checkout` | `kitchen.A_pour_potato` | `lab.A_set_thermal_mixer` |
+| B1 | `supermarket.B_get_drink` | `kitchen.B_search_drawers` | `lab.B_rearrange_tubes` |
+| B2 | `supermarket.B_rotate_shelf_stock` | `kitchen.B_swap_pots` | `lab.B_sample_tubes` |
+| B3 | `supermarket.B_scan_inventory` | `kitchen.B_make_coffee` | `lab.B_load_balanced_centrifuge` |
+| C1 | `supermarket.C_get_dated_product` | `kitchen.C_fry_meat` | `lab.C_process_and_balance` |
+| C2 | `supermarket.C_open_freezer_get_drink` | `kitchen.C_clear_dishes` | `lab.C_transfer_cycler_to_centrifuge` |
+
+```bash
+bench=plugin/RoboRSIBench
+roborsibench plan --config "$bench/config/supermarket.yml" --target C2 --include-task-graph
+```
+
+在 `task_graph` 中查看任务 ID 和前置关系，在 `nodes` 中查看实际执行顺序。超市 C2 会安排前置练习，厨房和实验室配置则将各个任务独立调度。需要一次选择多个任务时，可以重复指定 `--target`。
+
+如果想了解策略会看到哪些指令，可以先在本地预览一份示例提示。
+
+```bash
+python "$bench/core/prompts/compose.py" "$bench/config/prompts/examples/kitchen.json"
+```
+
+## 3. 不调用模型，先预检仿真
+
+从超市 A1 开始。下面的命令会启动 GPU 仿真，确认场景可加载，并保存可复用的计划。预检阶段不会测量策略的解题能力。
+
+```bash
+bench=plugin/RoboRSIBench
+mkdir -p runs
+trial=$(mktemp -d "$PWD/runs/bench.XXXXXX")
+launcher="$PWD/script/launch/roboevolve-python.sh"
+roborsibench preflight --config "$bench/config/supermarket.yml" --target A1 \
+  --runtime-launcher "$launcher" --output "$trial/check"
+cat "$trial/check/preflight.json"
+```
+
+确认每个节点都有 `"loaded": true`。若预检失败，请打开 `$trial/check/<节点名>/runtime.log`，检查资产路径、显存和仿真依赖。重试或更换目标时，请重新执行整个命令块，使用新目录。
+
+## 4. 运行策略
+
+**调用模型可能产生费用。** 自带策略使用主机上已登录的 Codex CLI。请先检查模型权限和预算。默认策略沙箱需要 Linux Landlock 支持。请把凭据保存在策略目录之外。
+
+在同一个终端中复用通过预检的计划。计划已经包含配置和目标，评测输出目录必须是新目录。
+
+```bash
+roborsibench run --from-preflight "$trial/check" \
+  --runtime-launcher "$launcher" --output "$trial/evaluation"
+```
+
+要评测自己的策略，在新一次运行时添加 `--policy /absolute/path/to/policy`。策略目录中需要有定义 `Policy` 类的 `agent.py`。可以从[自带策略示例](../policy/base_policy/agent.py)开始。要更换任务，请使用新的场景配置和代号重新预检。
+
+## 5. 查看评测结果
+
+```bash
+roborsibench inspect "$trial/evaluation"
+roborsibench inspect "$trial/evaluation" --node exam-A1-0
+```
+
+打开 `report.json` 查看整体完成情况与分数。使用其他计划时，可以从 `plan.json` 选取节点名。结合节点的 `status`、各个种子的 `rows` 和评分汇总 `scoring` 判断表现。即使评测正常结束，也可能有未成功的尝试。
+
+- **练习阶段**允许在动作预算内重置。保存的经验可以沿当前分支传给后续任务。
+- **考试阶段**每个种子只有一次尝试。策略需要主动声明 `done`，且最终状态通过 Check，才能计为自主成功。默认考试种子是 2234 和 2235。
+
+如果评测中断，可用原输出目录恢复。恢复执行也可能产生模型费用。
+
+```bash
+roborsibench resume --output "$trial/evaluation" --runtime-launcher "$launcher"
+```
+
+[Apache 2.0 许可](../LICENSE) · [导航组件署名](../core/navigation/LICENSE-RobotAgentBench.txt)
