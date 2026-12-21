@@ -1,6 +1,6 @@
 # RoboRSIBench | {phase}
 
-Playground can run several practice tasks in sequence. When practice ends, the host freezes the workspace. Downstream tasks inherit permitted experience according to the run configuration. In Exam each unseen seed starts from an independent copy of its assigned version. Changes made in one exam seed do not carry into another.
+Playground can run several tasks in sequence. When a Playground task ends, the host freezes the workspace. Downstream tasks inherit permitted experience according to the run configuration. In Exam each unseen seed starts from an independent copy of its assigned version. Changes made in one exam seed do not carry into another.
 
 ## Workspace
 

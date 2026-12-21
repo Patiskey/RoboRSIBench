@@ -41,6 +41,14 @@ def build_plan(config, targets=None):
                     nodes[name]["practice_checkpoint"] = checkpoint
         return name
 
+    if config.get("protocol") == "direct":
+        # A practice version belongs only to its own task, even in a full suite.
+        for key in order:
+            if key in selected:
+                practice = add("practice", key, "baseline", [])
+                add("exam", key, practice, [practice])
+        return nodes
+
     if config.get("practice_only"):
         # Practice sequences add lineage edges without changing the task DAG.
         for sequence in config.get("practice_sequences") or ():

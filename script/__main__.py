@@ -15,13 +15,74 @@ from ..core.interface.model import CodexGateway
 from ..core.workspace.versions import atomic_json
 
 
+PROTOCOLS = ("zero-shot", "direct", "transfer")
+SCENES = ("supermarket", "kitchen", "lab")
+
+
+def protocol_config(protocol, scene):
+    path = DEFAULT.parent / f"{scene}.yml"
+    if protocol == "transfer" and scene != "supermarket":
+        path = path.parent / "transfer" / path.name
+    config = load(path)
+    config["protocol"] = protocol
+    if protocol != "transfer":
+        for task in config["tasks"].values():
+            task["parents"] = []
+    return config
+
+
+def plan_info(config, args):
+    plan = {"gpu_slots": config["gpus"], "nodes": build_plan(config, args.target)}
+    if args.include_task_graph:
+        plan["task_graph"] = {
+            key: {"id": spec["id"], "label": spec.get("label", key), "parents": spec["parents"]}
+            for key, spec in config["tasks"].items()
+        }
+    return plan
+
+
+def run_protocols(args, parser):
+    if args.config or getattr(args, "from_preflight", None):
+        parser.error("--protocol uses built-in scenes and cannot override a config or preflight")
+    if args.target and not args.scene:
+        parser.error("Select --scene with --target because task keys repeat across scenes")
+    protocols = PROTOCOLS if args.protocol == "all" else (args.protocol,)
+    scenes = (args.scene,) if args.scene else SCENES
+    jobs = {}
+    for protocol in protocols:
+        for scene in scenes:
+            config = protocol_config(protocol, scene)
+            if args.target:
+                for key in args.target:
+                    if key not in config["tasks"]:
+                        parser.error(f"Unknown task {scene}/{key}")
+                    if protocol == "transfer" and not config["tasks"][key]["parents"]:
+                        parser.error(f"Transfer requires a target with prerequisites: {scene}/{key}")
+            jobs[f"{protocol}/{scene}"] = config
+    if args.op == "plan":
+        print(json.dumps({name: plan_info(cfg, args) for name, cfg in jobs.items()}, indent=2))
+        return
+
+    # Keep snapshots, reports and experience versions isolated between campaigns.
+    args.output.mkdir(parents=True, exist_ok=False)
+    for name, config in jobs.items():
+        job = argparse.Namespace(**vars(args))
+        job.output = args.output / name
+        if getattr(args, "startup_preflight_output", None):
+            job.startup_preflight_output = args.startup_preflight_output / name
+        execute(job, parser, config)
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="op", required=True)
     for op in ("plan", "run", "preflight", "resume"):
         p = sub.add_parser(op)
         if op != "resume":
-            p.add_argument("--config", type=Path, default=DEFAULT)
+            p.add_argument("--config", type=Path)
+            p.add_argument("--protocol", choices=(*PROTOCOLS, "all"),
+                           help="Evaluate a preset protocol across scenes or run all three sequentially")
+            p.add_argument("--scene", choices=SCENES, help="Restrict --protocol to one scene")
             p.add_argument("--target", action="append")
         if op != "plan":
             p.add_argument("--output", type=Path, required=True)
@@ -65,6 +126,14 @@ def main():
         "--request", help="Select events associated with a request ID"
     )
     args = parser.parse_args()
+    if getattr(args, "protocol", None):
+        return run_protocols(args, parser)
+    if getattr(args, "scene", None):
+        parser.error("--scene requires --protocol")
+    return execute(args, parser)
+
+
+def execute(args, parser, config=None):
     if args.op == "inspect":
         if not args.node:
             if args.events or args.request:
@@ -88,7 +157,7 @@ def main():
         return
     prepared = None
     if getattr(args, "from_preflight", None):
-        if args.target or args.config != DEFAULT:
+        if args.target or args.config not in (None, DEFAULT):
             parser.error("--from-preflight supplies both config and targets")
         prepared = json.loads((args.from_preflight / "prepared.json").read_text())
         checked = json.loads((args.from_preflight / "preflight.json").read_text())
@@ -98,21 +167,10 @@ def main():
             parser.error("Preflight did not load every requested node")
     if args.op == "resume":
         config = json.loads((args.output / "plan.json").read_text())["config"]
-    else:
-        config = prepared["config"] if prepared else load(args.config)
+    elif config is None:
+        config = prepared["config"] if prepared else load(args.config or DEFAULT)
     if args.op == "plan":
-        plan = {"gpu_slots": config["gpus"], "nodes": build_plan(config, args.target)}
-        if args.include_task_graph:
-            plan["task_graph"] = {
-                key: {"id": spec["id"], "label": spec.get("label", key), "parents": spec["parents"]}
-                for key, spec in config["tasks"].items()
-            }
-        print(
-            json.dumps(
-                plan,
-                indent=2,
-            )
-        )
+        print(json.dumps(plan_info(config, args), indent=2))
         return
     if args.op in ("run", "resume") and not args.no_sandbox:
         from ..policy.sandbox import landlock_abi

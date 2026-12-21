@@ -6,8 +6,9 @@ practice:
     Return the procedure as plain text, or exactly FINISH when enough has been learned.
   act: >-
     Try the proposed procedure using the current observation and the previous tool result.
-    Close the attempt with done, reset or give_up to collect its partial score before the remaining Action budget runs out.
-    Choose same or random seed for the next attempt.
+    Close the attempt with done if observations support completion, or give_up if you abandon it.
+    This lets the host distinguish completion claims from abandonments.
+    Both return progress and start the next attempt. Use seed_mode same, or random if another seed is available.
     Use the optional notes field for transferable lessons from observing the outcome.
 
 exam:

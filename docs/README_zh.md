@@ -1,10 +1,12 @@
 # RoboRSIBench
 
-[English](../README.md) · 简体中文
+[English](../README.md) · 简体中文 · [使用文档](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/)
 
 用超市、厨房、实验室三个场景的 30 个任务评测机器人策略。建议先选任务、预览执行计划，再用 GPU 检查场景能否加载，确认无误后再使用模型预算。
 
 **接入自己的策略** · [策略协议、提交与单任务测试](policy_zh.md)，含无需模型的最小示例。
+
+[评测协议](policy_zh.md#评测协议) · [批量启动](policy_zh.md#按协议批量启动)。Zero-shot 直接评测 30 个任务，Direct 对 30 个任务分别练习并在同一任务上评测，Transfer 按前置关系评测 15 个 B/C 目标。`roborsibench plan --protocol all` 可预览三个协议的全部计划。
 
 ## 1. 从 RoboEvolve 开始
 
@@ -40,7 +42,7 @@ bench=plugin/RoboRSIBench
 roborsibench plan --config "$bench/config/supermarket.yml" --target C2 --include-task-graph
 ```
 
-在 `task_graph` 中查看任务 ID 和前置关系，在 `nodes` 中查看实际执行顺序。超市 C2 会安排前置练习，厨房和实验室配置则将各个任务独立调度。需要一次选择多个任务时，可以重复指定 `--target`。
+在 `task_graph` 中查看任务 ID 和前置关系，在 `nodes` 中查看实际执行顺序。超市 C2 会安排前置练习，厨房和实验室配置则将各个任务独立调度。需要一次选择多个任务时，可以重复指定 `--target`。 以上为单场景基础配置。`--protocol transfer` 对三个场景均应用前置关系。
 
 如果想了解策略会看到哪些指令，可以先在本地预览一份示例提示。
 
@@ -66,6 +68,8 @@ cat "$trial/check/preflight.json"
 
 ## 4. 运行策略
 
+**Codex 必须通过评测宿主调用。** 使用 Codex 的策略须通过 `model.call` 请求推理，或通过 `model.open` 和 `model.coding` 使用编程会话。直接从策略或外部服务启动 Codex、直连其上游接口，都会绕过宿主的 token 计量，评测器无法核算这部分消耗。
+
 默认配置启用 LeRobot 录制。预检会跳过录制，所以在第一次实际评测前，请按[录制环境说明](policy_zh.md#4-正式运行与排错)安装独立依赖。
 
 **调用模型可能产生费用。** 自带策略使用主机上已登录的 Codex CLI。请先检查模型权限和预算。默认策略沙箱需要 Linux Landlock 支持。请把凭据保存在策略目录之外。
@@ -88,7 +92,7 @@ roborsibench inspect "$trial/evaluation" --node exam-A1-0
 
 打开 `report.json` 查看整体完成情况与分数。使用其他计划时，可以从 `plan.json` 选取节点名。结合节点的 `status`、各个种子的 `rows` 和评分汇总 `scoring` 判断表现。即使评测正常结束，也可能有未成功的尝试。
 
-- **练习阶段**允许在动作预算内重置。保存的经验可以沿当前分支传给后续任务。
+- **练习阶段（Playground）** 建议用 `done` 声明完成，或用 `give_up` 声明放弃。两者都会自动重开场景。保存的经验可以沿当前分支传给后续任务。
 - **考试阶段**每个种子只有一次尝试。策略需要主动声明 `done`，且最终状态通过 Check，才能计为自主成功。默认考试种子是 2234 和 2235。
 
 如果评测中断，可用原输出目录恢复。恢复执行也可能产生模型费用。

@@ -1,10 +1,12 @@
 # RoboRSIBench
 
-English · [简体中文](docs/README_zh.md)
+English · [简体中文](docs/README_zh.md) · [Documentation](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/)
 
 Evaluate a robot policy on 30 tasks across a supermarket, kitchen and laboratory. Select a scene, preview the task plan and confirm that the simulator can load it before spending a model budget.
 
 **Bring your own policy** · [Learn the protocol, submit a policy and test one task](docs/policy.md) with a model-free example.
+
+[Evaluation protocols](docs/policy.md#evaluation-protocols) · [Batch runs](docs/policy.md#running-evaluation-protocols). Zero-shot evaluates all 30 tasks immediately. Direct runs a separate Playground session and Exam for each of the 30 tasks. Transfer evaluates 15 B/C targets using prerequisite experience. Preview all three with `roborsibench plan --protocol all`.
 
 ## 1. Start from RoboEvolve
 
@@ -40,7 +42,7 @@ bench=plugin/RoboRSIBench
 roborsibench plan --config "$bench/config/supermarket.yml" --target C2 --include-task-graph
 ```
 
-Read `task_graph` for task IDs and parent relationships. The `nodes` section shows the actual schedule. Supermarket C2 has prerequisite practice sessions. The kitchen and laboratory configurations schedule each selected task independently. Repeat `--target` to select multiple tasks.
+Read `task_graph` for task IDs and parent relationships. The `nodes` section shows the actual schedule. Supermarket C2 has prerequisite Playground sessions. The kitchen and laboratory configurations schedule each selected task independently. Repeat `--target` to select multiple tasks. These are the base scene configurations. The `--protocol transfer` preset applies prerequisite graphs to all three scenes.
 
 To see the instructions a policy receives, render a sample prompt locally.
 
@@ -66,6 +68,8 @@ Look for `"loaded": true` on every node. For a failed node, open `$trial/check/<
 
 ## 4. Run a policy
 
+**Route every Codex request through the evaluation host.** Use `model.call` for inference or `model.open` and `model.coding` for coding sessions. Launching Codex independently or contacting its upstream API directly bypasses the benchmark’s token meter.
+
 The default configuration records LeRobot data. Preflight skips recording, so [prepare the separate recorder environment](docs/policy.md#4-run-the-benchmark-and-diagnose-problems) before the first evaluation.
 
 **Model usage may incur charges.** The bundled policy uses an authenticated Codex CLI on the host. Check your model access and budget first. The default policy sandbox requires Linux Landlock. Keep credentials outside your policy directory.
@@ -88,7 +92,7 @@ roborsibench inspect "$trial/evaluation" --node exam-A1-0
 
 Open `report.json` for overall completion and scores. For other plans, choose a node ID from `plan.json`. Look at the node's `status`, per-seed `rows` and `scoring` together. A completed evaluation can still contain unsuccessful attempts.
 
-- **Practice** allows resets within the action budget. Saved experience can pass to later tasks along the selected branch.
+- **Playground** attempts restart automatically after `done` or `give_up`. Prefer these explicit judgments so completion claims and abandonments can be counted separately. Saved experience can pass to later tasks along the selected branch.
 - **Exam** gives one attempt per seed. The policy must declare `done` and pass the final Check for autonomous success. The default exam seeds are 2234 and 2235.
 
 If an evaluation was interrupted, resume it with its existing output directory. Resuming can also use paid model calls.

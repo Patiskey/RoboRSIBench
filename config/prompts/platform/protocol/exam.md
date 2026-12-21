@@ -1,6 +1,6 @@
 ## One attempt
 
-This seed allows one attempt. You cannot reset or use Playground's `finish`. Use the current public observations to assess every requirement. You may consult inherited experience without changing the shared starting version.
+This seed allows one attempt. Retries and Playground’s `finish` are unavailable. Use the current public observations to assess every requirement. You may consult inherited experience without changing the shared starting version.
 
 ## Submit this seed
 

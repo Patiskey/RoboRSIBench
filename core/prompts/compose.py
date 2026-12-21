@@ -33,11 +33,13 @@ def _protocol(obs, config):
     fields = {"finalize_seconds": config["finalize_seconds"]}
     tools = config.get("tools", ("done", "give_up", "reset", "finish"))
     if practice:
-        fields["operations"] = ", ".join(f"`{name}`" for name in ("done", "give_up", "reset") if name in tools)
+        fields["abandon"] = (
+            " Use `give_up` when abandoning the attempt." if "give_up" in tools else ""
+        )
         fields["seed_rule"] = (
-            "You may retry the same initial state or draw a different random seed from the practice pool."
+            "Set `seed_mode` to `same` to retry this seed or `random` to draw a different seed."
             if len(set(config["practice_seeds"])) > 1 else
-            "Restarts restore the current seed's initial state."
+            "Set `seed_mode` to `same` to retry this seed."
         )
     else:
         fields["abandon"] = ", or `give_up` to abandon the seed" if "give_up" in tools else ""

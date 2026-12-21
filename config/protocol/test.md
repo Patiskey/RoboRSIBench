@@ -13,7 +13,7 @@
 
 ## 3. Step Budget and Single-Attempt Rules
 - **Step Limit**: The maximum simulation action step (`step`) budget for this task is **`{max_steps}` steps**.
-- **No Resets**: `reset()` is **NOT provided** in Test mode. Each episode allows **ONLY 1 execution attempt**, and all physical actions are irreversible. Inspect observations carefully and decide cautiously before critical actions.
+- **One attempt per seed.** Each episode allows a single attempt, and all physical actions are irreversible. Inspect observations carefully and decide cautiously before critical actions.
 - **Read-Only Experience**: Any experience files transferred from the training phase are strictly **read-only** in Test mode; you must NOT modify them or write back new experience across episodes.
 
 ## 4. Observation and Zero-Verifier-Feedback Rules
@@ -22,7 +22,7 @@
 
 ## 5. Episode Termination and Completion Declaration Rules
 
-- **Submit `done` or `give_up`** using the documented interface. Use `done` only when public observations support all requirements. Use `give_up` if you abandon the seed. The first accepted declaration ends the attempt. Test rejects Playground `finish` and `reset`.
+- **Submit `done` or `give_up`** using the documented interface. Use `done` only when public observations support all requirements. Use `give_up` if you abandon the seed. The first accepted declaration ends the attempt. Exam does not allow retries or Playground `finish`.
 - **At the action limit.** The host freezes the final public observation and opens a read-only review for any time remaining, up to the configured review window. The seed's wall deadline also applies during review. Inspect the final observation and declare before the host closes the seed.
 - **Scoring.** Autonomous completion requires your explicit `done` and a passing Check on the terminal scene.
 
