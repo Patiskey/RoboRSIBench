@@ -4,6 +4,8 @@
 
 用超市、厨房、实验室三个场景的 30 个任务评测机器人策略。建议先选任务、预览执行计划，再用 GPU 检查场景能否加载，确认无误后再使用模型预算。
 
+**接入自己的策略** · [策略协议、提交与单任务测试](policy_zh.md)，含无需模型的最小示例。
+
 ## 1. 从 RoboEvolve 开始
 
 按照 [RoboEvolve 安装教程](https://github.com/Scalelab-Evolve/RoboEvolve/blob/main/docs/README_zh.md)准备 Python 3.12、Isaac Sim、Isaac Lab、渲染器和[场景资产](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets)。评测实验室任务前，请完成其中的物理引擎配置。
@@ -64,6 +66,8 @@ cat "$trial/check/preflight.json"
 
 ## 4. 运行策略
 
+默认配置启用 LeRobot 录制。预检会跳过录制，所以在第一次实际评测前，请按[录制环境说明](policy_zh.md#4-正式运行与排错)安装独立依赖。
+
 **调用模型可能产生费用。** 自带策略使用主机上已登录的 Codex CLI。请先检查模型权限和预算。默认策略沙箱需要 Linux Landlock 支持。请把凭据保存在策略目录之外。
 
 在同一个终端中复用通过预检的计划。计划已经包含配置和目标，评测输出目录必须是新目录。
@@ -73,7 +77,7 @@ roborsibench run --from-preflight "$trial/check" \
   --runtime-launcher "$launcher" --output "$trial/evaluation"
 ```
 
-要评测自己的策略，在新一次运行时添加 `--policy /absolute/path/to/policy`。策略目录中需要有定义 `Policy` 类的 `agent.py`。可以从[自带策略示例](../policy/base_policy/agent.py)开始。要更换任务，请使用新的场景配置和代号重新预检。
+自定义策略请使用 [Policy 接入与提交指南](policy_zh.md)中的 `--policy` 命令。更换任务后请重新预检。
 
 ## 5. 查看评测结果
 

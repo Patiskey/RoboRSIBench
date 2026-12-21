@@ -4,6 +4,8 @@ English · [简体中文](docs/README_zh.md)
 
 Evaluate a robot policy on 30 tasks across a supermarket, kitchen and laboratory. Select a scene, preview the task plan and confirm that the simulator can load it before spending a model budget.
 
+**Bring your own policy** · [Learn the protocol, submit a policy and test one task](docs/policy.md) with a model-free example.
+
 ## 1. Start from RoboEvolve
 
 Follow the [RoboEvolve setup guide](https://github.com/Scalelab-Evolve/RoboEvolve#readme) to prepare Python 3.12, Isaac Sim, Isaac Lab, the renderer and [scene assets](https://www.modelscope.cn/datasets/byml2024/RoboRSIBenchAssets). For laboratory tasks, complete the additional physics setup there.
@@ -64,6 +66,8 @@ Look for `"loaded": true` on every node. For a failed node, open `$trial/check/<
 
 ## 4. Run a policy
 
+The default configuration records LeRobot data. Preflight skips recording, so [prepare the separate recorder environment](docs/policy.md#4-run-the-benchmark-and-diagnose-problems) before the first evaluation.
+
 **Model usage may incur charges.** The bundled policy uses an authenticated Codex CLI on the host. Check your model access and budget first. The default policy sandbox requires Linux Landlock. Keep credentials outside your policy directory.
 
 Reuse the checked plan in the same shell. The output directory must be new. The saved plan supplies the configuration and targets.
@@ -73,7 +77,7 @@ roborsibench run --from-preflight "$trial/check" \
   --runtime-launcher "$launcher" --output "$trial/evaluation"
 ```
 
-For your own policy, pass `--policy /absolute/path/to/policy` on a new run. The directory must include `agent.py` with a `Policy` class. Use the [bundled policy](policy/base_policy/agent.py) as a starting point. To change tasks, repeat the preflight with a different configuration and target.
+For a custom policy, use the `--policy` command in the [policy integration guide](docs/policy.md). Repeat the preflight if you change tasks.
 
 ## 5. Read the results
 
