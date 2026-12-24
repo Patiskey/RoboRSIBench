@@ -20,7 +20,7 @@ python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
 
-For [ASPIRE](docs/policy.md#connect-aspire), initialize the pinned NVlabs submodule and start the two providers manually.
+The [Policy Library](docs/policy-library/README.md) covers setup and platform changes for each policy. For [ASPIRE](docs/policy-library/aspire.md), initialize the pinned NVlabs submodule and start the two providers manually.
 
 ## 2. Pick a task and preview the plan
 

@@ -1,6 +1,6 @@
 # RoboRSIBench 迭代协议与策略接入指南
 
-[English](policy.md) · [任务表](README_zh.md) · [评测协议](#评测协议) · [单任务测试](#单任务测试) · [接入 ASPIRE](#接入-aspire) · [评分规则](#评分规则) · [按协议批量启动](#按协议批量启动)
+[English](policy.md) · [任务表](README_zh.md) · [评测协议](#评测协议) · [单任务测试](#单任务测试) · [Policy Library](policy-library/README.md) · [评分规则](#评分规则) · [按协议批量启动](#按协议批量启动)
 
 ## 评测协议
 
@@ -186,8 +186,6 @@ flowchart TD
 - 直接使用 `SimplePolicy` 可跑通 Codex 示例。它复用一个模型会话，逐轮读取观测，解析模型输出并调用动作接口。模型请求可能产生费用。
 
 `interact()` 返回后运行器关闭连接。策略应在返回前完成[本阶段的提交](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/submission/)。服务断开会中断请求，由运行器报告错误。
-
-使用 [ASPIRE](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/aspire/) 时，请先检出固定版本，再配置 SAM3 和 Contact-GraspNet 的共享端口。
 
 ## 运行首个策略
 
@@ -836,75 +834,6 @@ sequenceDiagram
 同一轮评测应保持 `ports.json` 不变。变更端口后，重启服务并从新输出目录启动评测。恢复旧评测时，服务仍需监听旧快照中的端口。
 
 下一步先运行 [SAM 双终端示例](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/service-setup/) 或直接[检查运行时访问键](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/observations/)。每次外部推理请求用 [api.model.request](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/api-model/#apimodelrequest) 记录。
-
-使用 [ASPIRE](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/aspire/) 时，请先检出固定版本，再配置 SAM3 和 Contact-GraspNet 的共享端口。
-
-## 接入 ASPIRE
-
-ASPIRE 是随 RoboRSIBench 提供的可选策略。它将一次尝试拆成多个程序片段，执行后根据观测和错误修正程序。在 Playground 阶段，协调会话审阅执行证据，整理可复用的技能。Exam 从指定的冻结版本开始，每个种子独立执行。
-
-运行策略会使用 Codex，可能产生费用。必须由宿主端通过 `api.model.open` 和 `api.model.coding` 发起会话，确保 token 进入评测账单。只看调度时使用 `plan`。
-
-## 检查版本与入口
-
-完成[安装与预检](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/install/)后，从 RoboEvolve 根目录运行。仅初始化适配器引用的 ASPIRE 子模块。服务依赖由后面的脚本单独准备。
-
-```bash
-bench=plugin/RoboRSIBench
-git submodule update --init -- "$bench"
-git -C "$bench" submodule update --init -- policy/aspire/upstream
-git -C "$bench/policy/aspire/upstream" rev-parse HEAD
-python -m pip install -e "./$bench[aspire]"
-roborsibench plan --protocol direct --scene supermarket --target A1
-```
-
-核对输出中的上游提交为 [fa00f0e](https://github.com/NVlabs/ASPIRE/tree/fa00f0ef2bc1d91d594b9aa502c22133c9f538f7)。`policy/aspire/policy.py` 导出 `Policy(BasePolicy)`。将目录传给 `--policy`，保留 `upstream`、`aspire_runtime`、`prompts` 和 `ports.json`。工作区、模型权重和服务环境均放在策略目录之外。
-
-## 手动启动推理服务
-
-服务和客户端读取同一份 `policy/aspire/ports.json`。默认 `sam3` 使用 8114，`contact_graspnet` 使用 8115。若端口被占用，在启动服务和创建评测快照前同时确认两个值可用且互不相同。评测服务端不会启动这些进程。
-
-在已安装 GPU 依赖的 Python 3.12 环境中运行 `bootstrap.sh`。默认复用当前环境中的 CUDA、PyTorch、TorchVision、Open3D、NumPy、SciPy、OpenCV 和 FastAPI。脚本在 `.cache/aspire` 准备服务副本及依赖。若指定 `ASPIRE_HOME`，所有终端需使用同一个绝对路径。独立安装上游锁定环境时使用 `bootstrap.sh --frozen`，并在每个服务终端设置 `ASPIRE_FROZEN=1`。
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/bootstrap.sh
-```
-
-替换下方的权重路径，使用已获访问权限的 SAM3 权重。分别在两个前台终端执行启动命令。第三个终端执行检查命令。检查将请求真实分割与抓取推理，需要 GPU。验证返回的掩码和抓取候选，然后保持服务运行。
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/start.sh sam3 --gpu 0 --checkpoint /path/to/sam3.pt
-```
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/start.sh contact_graspnet --gpu 0
-```
-
-```bash
-python plugin/RoboRSIBench/policy/aspire/services/check.py --source "${ASPIRE_HOME:-.cache/aspire}/source"
-```
-
-## 从单题到迁移
-
-准备好[录制环境](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/runs/)和宿主模型后，选择新的输出路径。以下命令对超市 A1 进行独立练习和盲考。切换到 Transfer B1 前先查看计划，确认依赖 A1 和 A2。使用新目录重新启动对应的协议。
-
-```bash
-roborsibench run --protocol direct --scene supermarket --target A1 \
-  --policy plugin/RoboRSIBench/policy/aspire \
-  --runtime-launcher "$PWD/script/launch/roboevolve-python.sh" \
-  --output "$PWD/runs/aspire-a1"
-roborsibench inspect "$PWD/runs/aspire-a1/direct/supermarket"
-roborsibench plan --protocol transfer --scene supermarket --target B1
-```
-
-## 核对一次运行
-
-- **输入与权限**　入口完成握手后读取 `api.policy_available_keys`。五份任务文档位于 `prompts/`，任务说明图位于 `resources/`。`/code/prompts/` 存放协调与执行会话的只读角色指令。不同场景的本体和传感器以本次授权为准。
-- **规划与执行**　适配器通过 `api.robot.plan_ee` 和 `api.robot.plan_motion` 请求规划。规划只检查静态环境。轨迹和底盘指令需要另行调用 `api.action`，随后核对动作回执和最新观测。
-- **经验与交卷**　检查 `plan.json` 中的来源和依赖、练习提交的技能目录及下游实际读取记录。仅有文件继承不能证明策略使用了技能。盲考仍需声明 `done` 并满足最终 Check。
-- **计量**　检查场景输出目录下的 `model-usage.json`。宿主调用进入 `by_source.gateway`。外部推理通过 `api.model.request` 记录各次尝试，进入 `by_source.policy`。不要对网关调用重复申报。详见[计量接口](https://scalelab-evolve.github.io/docs/zh/docs/roborsibench/api-model/)。
-
-服务故障时先检查端口、权重和依赖。修改端口后重启服务并新建评测，以刷新只读快照。完成评测后，在两个服务终端分别按 Ctrl+C 退出。
 
 ## 运行时访问键
 

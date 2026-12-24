@@ -1,6 +1,6 @@
 # RoboRSIBench iteration protocol and policy integration
 
-[简体中文](policy_zh.md) · [Task IDs](../README.md) · [Evaluation protocols](#evaluation-protocols) · [Single-task test](#single-task-test) · [Connect ASPIRE](#connect-aspire) · [Scoring rules](#scoring-rules) · [Batch runs](#running-evaluation-protocols)
+[简体中文](policy_zh.md) · [Task IDs](../README.md) · [Evaluation protocols](#evaluation-protocols) · [Single-task test](#single-task-test) · [Policy Library](policy-library/README.md) · [Scoring rules](#scoring-rules) · [Batch runs](#running-evaluation-protocols)
 
 ## Evaluation protocols
 
@@ -188,8 +188,6 @@ flowchart TD
 - Try `SimplePolicy` for a working Codex example. It reuses a session, reads observations and translates model replies into actions. Model calls may incur charges.
 
 The runner closes the connection after `interact()` returns. Complete [submission](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/submission/) before returning. Disconnection interrupts requests and the runner reports the error.
-
-For [ASPIRE](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/aspire/), check out the pinned revision and configure the shared SAM3 and Contact-GraspNet ports.
 
 ## Run your first policy
 
@@ -848,75 +846,6 @@ External inference uses a separate HTTP interface. The built-in `model.open` and
 Keep `ports.json` unchanged during a run. Restart the service and use a fresh output directory after changing a port. A resumed run still expects the port in the original snapshot.
 
 Try the [two-terminal SAM example](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/service-setup/) or continue to [runtime keys](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observations/). Record each external inference attempt with [api.model.request](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-model/#apimodelrequest).
-
-For [ASPIRE](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/aspire/), check out the pinned revision and configure the shared SAM3 and Contact-GraspNet ports.
-
-## Connect ASPIRE
-
-ASPIRE is an optional policy distributed with RoboRSIBench. Its worker builds a program in blocks, executes them and uses observations and errors to revise the program. During Playground a coordinator reviews the evidence and records reusable skills. Each Exam seed receives an independent copy of its assigned frozen version.
-
-Running the policy uses Codex and may incur charges. Open sessions through the host with `api.model.open` and continue them with `api.model.coding` so the benchmark can count tokens. Use `plan` to inspect the schedule without a model.
-
-## Verify the revision and entry point
-
-Complete [installation and preflight](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/install/), then start at the RoboEvolve root. Initialize the pinned ASPIRE checkout. The service bootstrap handles provider dependencies separately.
-
-```bash
-bench=plugin/RoboRSIBench
-git submodule update --init -- "$bench"
-git -C "$bench" submodule update --init -- policy/aspire/upstream
-git -C "$bench/policy/aspire/upstream" rev-parse HEAD
-python -m pip install -e "./$bench[aspire]"
-roborsibench plan --protocol direct --scene supermarket --target A1
-```
-
-Check that the revision matches [fa00f0e](https://github.com/NVlabs/ASPIRE/tree/fa00f0ef2bc1d91d594b9aa502c22133c9f538f7). The entry point `policy/aspire/policy.py` exports `Policy(BasePolicy)`. Pass its directory to `--policy`. Keep `upstream`, `aspire_runtime`, `prompts` and `ports.json` together. Store service environments, weights and run directories outside the policy.
-
-## Start the providers manually
-
-Both clients and services read `policy/aspire/ports.json`. The defaults are `8114` for `sam3` and `8115` for `contact_graspnet`. Choose two different available ports before starting the services and creating the evaluation snapshot. The operator owns both processes.
-
-Run `bootstrap.sh` in a Python 3.12 GPU environment. By default it reuses CUDA, PyTorch, TorchVision, Open3D, NumPy, SciPy, OpenCV and FastAPI from that environment. It prepares a separate checkout and dependencies under `.cache/aspire`. If you set `ASPIRE_HOME`, use the same absolute path in all terminals. To use the upstream locked environments, run `bootstrap.sh --frozen` and export `ASPIRE_FROZEN=1` in both service terminals.
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/bootstrap.sh
-```
-
-Replace the checkpoint path with your authorized local SAM3 weights. Run each server in its own foreground terminal. Run the check in a third terminal. It performs real GPU inference for segmentation and grasp detection. Verify that it returns masks and grasp candidates. Leave both servers running.
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/start.sh sam3 --gpu 0 --checkpoint /path/to/sam3.pt
-```
-
-```bash
-bash plugin/RoboRSIBench/policy/aspire/services/start.sh contact_graspnet --gpu 0
-```
-
-```bash
-python plugin/RoboRSIBench/policy/aspire/services/check.py --source "${ASPIRE_HOME:-.cache/aspire}/source"
-```
-
-## Run a single task and inspect transfer
-
-Prepare the [recorder](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/runs/) and host gateway. Choose a new output directory. The commands below run Direct on supermarket A1, then preview Transfer for B1. Confirm that A1 and A2 precede the B1 exam. Use a fresh output directory when launching that protocol.
-
-```bash
-roborsibench run --protocol direct --scene supermarket --target A1 \
-  --policy plugin/RoboRSIBench/policy/aspire \
-  --runtime-launcher "$PWD/script/launch/roboevolve-python.sh" \
-  --output "$PWD/runs/aspire-a1"
-roborsibench inspect "$PWD/runs/aspire-a1/direct/supermarket"
-roborsibench plan --protocol transfer --scene supermarket --target B1
-```
-
-## Audit a run
-
-- **Inputs and permissions**. After handshake, inspect `api.policy_available_keys`. The five task documents live in `prompts/` and reference images in `resources/`. The read-only `/code/prompts/` contains coordinator and worker instructions. Use the current grant to discover robots and sensors.
-- **Planning and execution**. The adapter requests `api.robot.plan_ee` and `api.robot.plan_motion` from the host. Planning considers static geometry. Send trajectories and chassis commands separately with `api.action`, then check the receipt and the next observation.
-- **Experience and submission**. Inspect the sources and dependencies in `plan.json`. Verify the skills submitted during Playground and check which ones the downstream program actually used. In Exam, the policy must declare `done` and satisfy the final Check.
-- **Metering**. Inspect `model-usage.json` under the scene output directory. Host calls appear in `by_source.gateway`. External attempts reported through `api.model.request` appear in `by_source.policy`. Avoid counting gateway calls twice. See [the metering API](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-model/).
-
-If a provider fails, check the port, weights and dependencies. After changing ports, restart both services and create a new evaluation snapshot. Press Ctrl+C in each server terminal when finished.
 
 ## Runtime keys
 

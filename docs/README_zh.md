@@ -20,7 +20,7 @@ python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
 
-使用 [ASPIRE](policy_zh.md#接入-aspire) 时单独检出 NVlabs 上游，按教程手动启动推理服务。
+[Policy Library](policy-library/README.md) 收录各策略的接入与适配记录。运行 [ASPIRE](policy-library/aspire_zh.md) 前，请检出固定的上游版本并启动两项推理服务。
 
 ## 2. 选择任务并预览计划
 
