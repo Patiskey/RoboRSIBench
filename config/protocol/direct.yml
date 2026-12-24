@@ -1,0 +1,3 @@
+protocol: direct
+exam:
+  separate_seeds: true

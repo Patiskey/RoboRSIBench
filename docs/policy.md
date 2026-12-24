@@ -1,25 +1,10 @@
 # RoboRSIBench iteration protocol and policy integration
 
-[中文](policy_zh.md) · [Protocols](#evaluation-protocols) · [Batch runs](#running-evaluation-protocols) · [Task list](../README.md) · [Architecture](#architecture-and-lifecycle) · [Single-task test](#single-task-test) · [Policy API](#policy-api-and-hooks) · [Scoring](#scoring-rules) · [External services](#appendix-external-model-service-setup)
-
-## Iteration protocol
-
-RoboRSIBench evaluates how a policy acquires experience during the Playground phase, applies it to new tasks and determines when a task is complete. The task graph defines which Playground sessions precede each blind evaluation (Exam) and in what order.
-
-**A policy is the unit of submission.** It selects observations, generates actions, decides when to retry, records experience and declares outcomes. A policy may combine models, planners, controllers and memory or coordinate multiple agents. During the Playground phase, a policy can update skills, parameters or notes in its workspace while keeping model weights fixed.
-
-**Exam success criteria**
-
-A valid exam attempt counts as a success when both conditions hold.
-
-1. The policy explicitly submits `done` based on public observations.
-2. The terminal scene passes the task evaluator (Check) at submission time.
-
-Reaching the physical goal does not trigger automatic submission.
+[简体中文](policy_zh.md) · [Task IDs](../README.md) · [Evaluation protocols](#evaluation-protocols) · [Single-task test](#single-task-test) · [Connect ASPIRE](#connect-aspire) · [Scoring rules](#scoring-rules) · [Batch runs](#running-evaluation-protocols)
 
 ## Evaluation protocols
 
-The protocol determines which experience is available at the start of each exam. The two phases are Playground and Exam. The `phase` field returns `practice` and `exam` respectively. All three protocols use the same exam success criteria.
+The protocol determines which experience is available at the start of each exam. The two phases are Playground and Exam. The `phase` field returns `playground` and `exam` respectively. All three protocols use the same exam success criteria.
 
 | Protocol | Playground schedule | Exam input version | Default exam coverage |
 | --- | --- | --- | --- |
@@ -27,13 +12,32 @@ The protocol determines which experience is available at the start of each exam.
 | Direct (`direct`) | Start each task in a separate Playground session from `baseline`, then evaluate that same task | The version submitted by that task's Playground session | All 30 tasks across three scenes |
 | Transfer (`transfer`) | Run the graph prerequisites in the Playground before evaluating the target | A version containing only prerequisite experience for that target | B1–B3 and C1–C2 in each scene, 15 tasks total |
 
-For supermarket B1, Zero-shot evaluates B1 immediately, Direct runs B1 in the Playground before evaluating B1, and Transfer runs A1 and A2 in the Playground before evaluating B1. Direct uses separate Playground and exam seeds and isolates experience by task. In Transfer, a B task may become a Playground node for a C task after its own exam. That session benefits downstream tasks only. Changes made during an exam are never inherited.
+For supermarket B1, Zero-shot evaluates B1 immediately, Direct runs B1 in the Playground before evaluating B1, and Transfer runs A1 and A2 in the Playground before evaluating B1. Direct uses separate Playground and exam seeds and isolates experience by task.
 
-### Transfer prerequisites
+In Transfer, a B task may become a Playground node for a C task after its own exam. That session benefits downstream tasks only. Changes made during an exam are never inherited.
+
+**Which version starts supermarket B1 under each protocol?**
+
+```mermaid
+flowchart TD
+    A["Baseline policy"] --> Z["Zero-shot"]
+    A --> D["Direct"]
+    A --> T["Transfer"]
+    Z --> Z1["Use the baseline"]
+    D --> D1["Playground B1 and submit"]
+    T --> T1["Playground A1, then A2<br/>Submit after each"]
+    Z1 --> ZE["B1 exam"]
+    D1 --> DE["B1 exam"]
+    T1 --> TE["B1 exam"]
+    classDef exam fill:#e0f5ed,stroke:#489b82
+    class ZE,DE,TE exam
+```
+
+## Transfer prerequisites
 
 The table lists immediate prerequisites. The scheduler expands transitive dependencies and groups Playground sessions by input version. Separate branches may run the same Playground task on different input versions.
 
-| Target | [Supermarket](../config/supermarket_base.yml) | [Kitchen](../config/transfer/kitchen.yml) | [Laboratory](../config/transfer/lab.yml) |
+| Target | Supermarket | Kitchen | Laboratory |
 | --- | --- | --- | --- |
 | B1 | A1, A2 | A2, A3, A4 | A1 |
 | B2 | A3 | A4, A1 | A1, A2, A3 |
@@ -43,27 +47,41 @@ The table lists immediate prerequisites. The scheduler expands transitive depend
 
 With two exam seeds per target, the protocols schedule 60, 60 and 30 exam attempts respectively. For comparisons across protocols, use matching sets of target tasks and seeds and report Playground budgets separately.
 
-## Architecture and lifecycle
+## Compare execution plans
 
-### Components and isolation boundaries
+These `--protocol` commands require a build with batch evaluation support. Check `roborsibench plan --help` first. If the option is absent, use [a single-scene configuration](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/tasks/). The base graph may differ from a protocol graph.
+
+```bash
+for protocol in zero-shot direct transfer; do
+  roborsibench plan --protocol "$protocol" --scene supermarket --target B1
+done
+```
+
+[Run one protocol or all three](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/runs/)
+
+## Components and interaction sequence
+
+## Components and isolation boundaries
 
 The `roborsibench run` command starts an evaluation with the following components.
 
 | Component | Scope | Responsibilities |
 | --- | --- | --- |
 | Exam Server | Evaluation run | Schedule task nodes, advance simulation, manage budgets and experience versions, run Check and aggregate results |
-| Exam Client | One Playground session or exam seed | Connect to the server, apply the sandbox, load `agent.py` and run the policy |
-| Policy | Current client process | Access authorized operations through `self.interface`, run the decision loop and submit results |
+| Exam Client | One Playground session or exam seed | Connect to the server, apply the sandbox, load `agent.py` or `policy.py` and run the policy |
+| Policy | Current client process | Access authorized operations through `self.api`, run the decision loop and submit results |
 | External model service | Independent operator-managed process | Load model weights, handle policy inference requests and return results |
+
+**Processes and sandbox boundaries**
 
 ```mermaid
 flowchart TB
     S["Exam Server<br/>Schedule · Simulate<br/>Score · Version"]
     G["Host Codex gateway<br/>model.call · model.coding"]
     subgraph C["Exam Client · Policy sandbox"]
-        API["PolicyClient · self.interface"]
-        P["agent.py · Policy"]
-        K["Codebase<br/>agent.py · ports.json"]
+        API["PolicyClient · self.api"]
+        P["agent.py / policy.py · Policy"]
+        K["Codebase<br/>Policy · ports.json"]
         W["Workspace<br/>Memory + task inputs"]
         API <--> P
         K --> P
@@ -79,11 +97,13 @@ flowchart TB
 
 **All Codex calls must go through the evaluation host.** The benchmark cannot meter tokens for calls that bypass the host.
 
-**Sandbox boundary.** The [client runner](../policy/runner.py) connects to the server and applies Landlock and seccomp before importing `agent.py`. The restrictions cover module imports, top-level code and policy execution. The host runs built-in `model.coding` sessions in a separate environment.
+**Sandbox boundary.** The [client runner](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/policy/runner.py) connects to the server and applies Landlock and seccomp before importing the policy entry point. The restrictions cover module imports, top-level code and policy execution. The host runs built-in `model.coding` sessions in a separate environment.
 
 **Port configuration.** The dotted lines indicate two uses of `ports.json`. The operator starts the external service before evaluation. The service reads the file from the policy source directory. The policy reads the copy in the run's read-only snapshot.
 
-### Client lifecycle
+## Client lifecycle
+
+**Exam Client and Exam Server**
 
 ```mermaid
 sequenceDiagram
@@ -94,8 +114,8 @@ sequenceDiagram
     S->>C: Start runner in workspace
     C->>S: Connect request and receipt channels
     C->>C: Apply sandbox
-    C->>P: Import agent.py and create Policy
-    P->>S: handshake / observe.configure
+    C->>P: Import the policy entry point and create Policy
+    P->>S: Automatic handshake
     S-->>P: Phase and observation grants
     loop Until retry or submission
         P->>S: Read task and observations
@@ -106,7 +126,7 @@ sequenceDiagram
     end
     alt Playground
         opt Retry
-            P->>S: done / give_up
+            P->>S: done / give_up / reset
             S-->>P: Score and restart the observation loop
         end
         P->>S: Save experience and submit finish
@@ -118,46 +138,81 @@ sequenceDiagram
     S->>C: Reap processes and archive records
 ```
 
-The diagram shows voluntary submission. In the Playground, `done` or `give_up` restarts the scene and resumes the observation loop in the same process without reloading `agent.py`. When the action budget is exhausted, the server sends a `finalizing` event and the client enters [finalization](#attempt-settlement-and-finalization).
+After a playground attempt the same process can read the new scene. At the step limit, use the error receipt to [submit](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/submission/).
 
-### Playground, Exam and experience transfer
+[Trace workspace versions](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/inheritance/) · [Explore external service lifecycles](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/services/)
 
-**Playground.** Attempts within a session share one action budget. Each settlement returns a progress score. The policy can revise its approach and save experience in the workspace. On `finish`, the server freezes the workspace version for downstream nodes specified by the task graph.
+## Evaluation lifecycle
 
-**Exam.** Each seed permits one attempt. The policy can adapt its actions to observations throughout the attempt. All seeds of an exam node start independently from the same input version. Changes made during one attempt do not propagate to other seeds.
+## Integration steps
 
-For `--target B1` in the default supermarket configuration, the server schedules the A1 and A2 Playground sessions in sequence. Both B1 exam seeds receive the workspace version submitted at the end of A2.
+| Step | Expected result |
+| --- | --- |
+| [Lifecycle](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/architecture/) | Identify playground nodes and isolated exam seeds |
+| [Configuration](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observation-config/) | Select tasks, budgets, permissions and default frame contents |
+| [Workspace initialization](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/workspace/) | Start from read-only code and load inherited files and [platform prompts](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/prompts/) |
+| [Start third-party services](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/services/) | Start and probe any services before launching the policy |
+| [Runtime keys](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observations/) | Read authorized data from one frame, [act](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/actions/) and check receipts |
+| [Reset and submit](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/submission/) | Submit playground files and declare an outcome per exam seed |
+
+Use the [model-free example](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) to test setup, then try the [custom loop](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/interaction/). See the [API Reference](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/client/) for signatures, argument types and results.
+
+## One policy invocation
+
+Each playground node or exam seed starts a policy instance. The runner handles the handshake and calls `interact()` once. The policy controls the loop and may read multiple times, run a model, send an action and read again. Only actions spend action steps. Inference and waiting still cost wall time.
+
+**From construction to submission**
 
 ```mermaid
-flowchart LR
-    A["Playground A1<br/>Retrieve drink"] -->|Version 1| B["Playground A2<br/>Sort drinks"]
-    B --> F["Freeze version 2"]
-    F --> C["B1 exam<br/>Seed 2234"]
-    F --> D["B1 exam<br/>Seed 2235"]
+flowchart TD
+    A["Create Policy(api)"] --> H["Automatic handshake()"]
+    H --> I["Enter interact()"]
+    I --> R["api.read observations and budget"]
+    R --> M["Policy reasoning and API calls"]
+    M --> D{"Next step"}
+    D -->|Observe again| R
+    D -->|Act| X["api.action"]
+    X -->|Receipt| R
+    X -->|STEP_LIMIT| F["Policy reviews frozen evidence"]
+    D -->|End attempt| T["api.done or api.give_up"]
+    T -->|Playground retry| R
+    T -->|Submit playground| S["submit saves experience and calls api.finish"]
+    T -->|Exam| E["End seed"]
+    F -->|Playground| S
+    F -->|Exam| T
 ```
 
-Version numbers indicate creation order. Resource availability determines whether seeds run sequentially or concurrently. Scheduling does not affect the input version.
+## Choose a policy
 
-The `roborsibench plan` output identifies each node's input version in `source` and its prerequisites in `depends_on`. Targeting supermarket A1 alone schedules only its exam. The base kitchen and laboratory configurations schedule independent tasks. The `--protocol transfer` preset loads their prerequisite graphs.
+- Subclass `BasePolicy` and implement `interact()`. Use `self.api` for communication. To persist experience, write files in `submit()` before calling `super().submit(...)`.
+- Try `SimplePolicy` for a working Codex example. It reuses a session, reads observations and translates model replies into actions. Model calls may incur charges.
 
-## 1. Policy submission and evaluation startup
+The runner closes the connection after `interact()` returns. Complete [submission](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/submission/) before returning. Disconnection interrupts requests and the runner reports the error.
 
-### Prerequisites
+For [ASPIRE](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/aspire/), check out the pinned revision and configure the shared SAM3 and Contact-GraspNet ports.
 
-Follow the [installation guide](https://github.com/Scalelab-Evolve/RoboEvolve#readme) to configure the simulator, evaluation plugin and assets. Run all commands in one Bash session from the **RoboEvolve repository root** unless the appendix specifies separate terminals. The minimal example uses GPU 0 and the default Linux Landlock sandbox. It requires neither model credentials nor LeRobot.
+## Run your first policy
 
 **Route every Codex request through the evaluation host.** Use `model.call` for inference or `model.open` and `model.coding` for coding sessions. Launching Codex independently or contacting its upstream API directly bypasses the benchmark’s token meter.
 
-### Policy directory
+## Prerequisites
 
-`--policy` accepts a local directory path. For an existing policy, set `policy_dir` to its absolute path, verify the directory requirements below and run the [single-task test](#single-task-test). Model calls from a custom policy may incur charges.
+Follow the [installation guide](https://scalelab-evolve.github.io/docs/en/docs/roboevolve/install/) to configure the simulator, evaluation plugin and assets. Run all commands in one Bash session from the **RoboEvolve repository root**.
 
-- The top-level `agent.py` must export a `Policy` class derived from `BasePolicy`. Include required modules, configuration and resources.
+The minimal example uses GPU 0 and the default Linux Landlock sandbox. It requires neither model credentials nor LeRobot.
+
+## Policy directory
+
+`--policy` accepts a local directory path. For an existing policy, set `policy_dir` to its absolute path, verify the directory requirements below and run the [single-task test](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/). Model calls from a custom policy may incur charges.
+
+- The top-level `agent.py` or `policy.py` must export a `Policy` class derived from `BasePolicy`. Include required modules, configuration and resources.
 - Keep the output directory outside the policy directory. Exclude symbolic links, caches, credentials and previous runs.
 - The server snapshots the source at startup. Source changes require a new run.
 - The CLI runs locally without uploading results. For reproducibility, include the launch command, configuration and dependency, code and asset versions with the submission.
 
-### Minimal policy
+## Minimal policy
+
+The stages are Playground and Exam. The API returns `"playground"` and `"exam"` respectively in `self.api.phase`.
 
 The commands create a policy directory under `runs/` and print its path. The example verifies observation delivery, action execution and submission. The expected outcome is a completed evaluation with an unsuccessful task attempt.
 
@@ -168,29 +223,50 @@ cat > "$policy_dir/agent.py" <<'PY'
 from pathlib import Path
 from plugin.RoboRSIBench.policy.base_policy import BasePolicy
 
+from plugin.RoboRSIBench.policy.base_policy import ToolError
 
 class Policy(BasePolicy):
-    async def decide(self, observation, images):
-        if self.last_result is None and "action" in observation["tools"] and observation.get("qpos"):
-            return {"tool": "action", "args": {"qpos": observation["qpos"], "steps": 1}}
-        if observation["phase"] == "practice":
-            return {"tool": "finish", "args": {"status": "give_up"}}
-        return {"tool": "give_up", "args": {"seed_mode": "same"}}
+    async def interact(self):
+        api = self.api
+        q = f"robot/{api.robot_name}/qpos"
+        data = (await api.read([q, "exam/step_budget"])).result
+        try:
+            await api.action(qpos=data[q][0].tolist(), steps=1)
+        except ToolError as exc:
+            if exc.reply["code"] != "STEP_LIMIT":
+                raise
+            if api.phase == "playground":
+                return await self.submit("give_up")
+        if api.phase == "exam":
+            return await api.give_up()
+        result = (await api.give_up(include_settled_attempt=True)).result
+        return await self.submit("give_up", generation=result["generation"])
 
-    async def finalize(self):
+    async def submit(self, *args, **kwargs):
         path = Path("playground-count.txt")
         count = int(path.read_text()) if path.exists() else 0
         path.write_text(str(count + 1))
-
-    async def on_exam_finalizing(self, notice):
-        await self.interface.call("give_up", {"seed_mode": "same"})
+        return await super().submit(*args, **kwargs)
 PY
 echo "$policy_dir"
 ```
 
-The policy holds the initial joint positions for one control step and ends the attempt on the next turn. In the Playground it saves a counter and submits `finish` with `status="give_up"`. In an exam it submits `give_up`. The exam finalization hook overrides the default model review.
+Hold the current joint positions for one control step, then give up. Playground writes a counter in `submit()` before finishing. An exam returns the `give_up()` result directly.
 
-### Single-task test
+## Single-task test
+
+**How to verify the first A1 run**
+
+```mermaid
+flowchart TD
+    A["Policy directory<br/>agent.py"] --> R["roborsibench run"]
+    B["One exam seed<br/>policy-smoke.yml"] --> R
+    R --> H["Read joint positions after handshake"]
+    H --> M["Hold for one step<br/>Then call give_up"]
+    M --> I["roborsibench inspect"]
+    I --> V["Run result<br/>completed · used = 1"]
+    I --> S["Task result<br/>success = false"]
+```
 
 **Test configuration.** `runs/policy-smoke.yml` inherits the supermarket tasks, selects exam seed `2234` and disables recording. The command overwrites an existing file at that path. To preserve a custom configuration, choose another filename and update subsequent commands.
 
@@ -199,8 +275,9 @@ mkdir -p runs
 cat > runs/policy-smoke.yml <<'YAML'
 defaults: [../plugin/RoboRSIBench/config/supermarket.yml, _self_]
 exam:
-  recording: {enabled: false}
-  exam_seeds: [2234]
+  seeds: [2234]
+
+recording: {enabled: false}
 YAML
 ```
 
@@ -212,7 +289,9 @@ roborsibench run --config runs/policy-smoke.yml --target A1 \
   --output "$PWD/runs/smoke-a1"
 ```
 
-Each new run requires a previously unused `--output` path. Set `policy_dir` again in a new shell. To change scenes, update the scene YAML referenced by the test configuration and select a [task key](../README.md). The server resolves prerequisites automatically. Preview the plan with `roborsibench plan --config runs/policy-smoke.yml --target A1`.
+Each new run requires a previously unused `--output` path. Set `policy_dir` again in a new shell.
+
+To change scenes, update the scene YAML referenced by the test configuration and select a [task key](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/tasks/). The server resolves prerequisites automatically. Preview the plan with `roborsibench plan --config runs/policy-smoke.yml --target A1`.
 
 **Result inspection**
 
@@ -229,24 +308,367 @@ In `runs/smoke-a1/report.json`, `nodes["exam-A1-0"]` contains the node status. I
 | `reason` and `success` | `give_up` and `false` | The example deliberately stopped short of solving the task |
 | `score` | May exceed zero | Measures task progress. The `success` field records completion |
 
-## 2. Client startup and policy iteration
+[Build a custom interaction loop](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/interaction/) · [Verify experience transfer](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/inheritance/)
 
-### Initialization and handshake
+## Configuration and grants
 
-| Stage | Runtime behavior | Integration requirements |
-| --- | --- | --- |
-| Scheduling | [PolicyWorker](../core/exam/worker.py) prepares the workspace from the node's input version and runs `python -P -m plugin.RoboRSIBench.policy.runner` | `--runtime-launcher` selects the simulation launcher. The client runner loads the policy entry point |
-| Client initialization | Connect to the server, apply the sandbox, import `agent.py` and instantiate `Policy(client)` | Overrides of `__init__` must call `super().__init__(interface)` first. Observation grants are available after the handshake |
-| Handshake complete | [run_policy](../policy/base_policy/__init__.py) calls `policy.run()`, which runs `interact()` while listening for host events | Read `self.interface.phase` or `observation["phase"]` to identify the Playground (`practice`) and Exam (`exam`) phases |
-| First observation | The default loop follows `observe → decide → tool call` | Read the task, check permissions and remaining steps, then decide whether to request inference |
+## Complete default configuration
 
-### Source snapshot and workspace
+This single file expands the supermarket and policy defaults. Save it as `runs/supermarket-defaults.yml` in the repository root. Lines starting with `#` show optional settings omitted by default.
+
+```yaml
+environment:
+  runtime:
+    runtime_manager:
+      device_capacity: 1
+
+playground:
+  steps_limit: 6000
+  coding_timeout_s: 18000
+  seeds: [100, 101, 102, 103, 104, 105]
+  only: false
+  roots_first: false
+  root_checkpoints: {}
+  # sequences: [[A1, A2]]
+  # order: [A1, A2]
+  # before_exams: [A1]
+
+exam:
+  steps_limit: 2000
+  wall_seconds: 18000
+  seeds: [2234, 2235]
+  separate_seeds: false
+
+finalize_seconds: 300
+wall_seconds: null
+tick_hz: null
+tools: [action, navigation.map, done, give_up, reset, finish]
+model_env: []
+gpus: ["0"]
+runtimes_per_gpu: 1
+gpu_runtime_slots: {}
+gpu_reserve_mib: 0
+planner_preflight: false
+fail_fast: false
+full_trace: false
+recording:
+  enabled: true
+  live_preview: false
+  every_n_steps: 1
+  # python: /path/to/lerobot/bin/python
+experience_only: false
+workspace_experience: false
+compose_experience: false
+
+policy:
+  path: ../plugin/RoboRSIBench/policy/base_policy
+  params: {}
+  cuda: false
+  read_paths: []
+  read_path_envs: []
+  observation:
+    # fields: [description, qpos, target_qpos, qvel, arms, chassis, kinematics]
+    sensors:
+      "*_camera": [rgb, depth, calibration]
+      scanner: [result]
+      navigation: [map]
+
+tasks:
+  A1: {id: supermarket.A_get_drink, parents: []}
+  A2: {id: supermarket.A_sort_drinks, parents: []}
+  A3: {id: supermarket.A_restock_shelf, parents: []}
+  A4: {id: supermarket.A_transfer_crate, parents: []}
+  A5: {id: supermarket.A_scan_checkout, parents: []}
+  B1: {id: supermarket.B_get_drink, parents: [A1, A2]}
+  B2: {id: supermarket.B_rotate_shelf_stock, parents: [A3]}
+  B3: {id: supermarket.B_scan_inventory, parents: [A2, A3, A4, A5]}
+  C1: {id: supermarket.C_get_dated_product, parents: [B1, B2]}
+  C2: {id: supermarket.C_open_freezer_get_drink, parents: [B1, B3]}
+
+prompt_template: plugin/RoboRSIBench/config/prompts/templates/base.yml
+```
+
+## Configuration fields
+
+### Environment and inheritance
+
+`environment.runtime.runtime_manager.device_capacity` sets runtime manager capacity per device, default 1. Registered tasks supply control rate, sensors and physics settings. To shorten the expanded file, list presets in `defaults` and position local overrides with `_self_`.
+
+### Phases and shared settings
+
+| Setting | Meaning |
+| --- | --- |
+| `playground.steps_limit` | Action steps shared across attempts in one playground node. |
+| `playground.coding_timeout_s` | Interactive coding timeout in a 6000-step playground node, 1 to 28800 seconds. |
+| `exam.steps_limit` | Action budget per exam seed. |
+| `finalize_seconds` | Review seconds after step exhaustion, capped by the remaining exam wall time. |
+| `wall_seconds` | Shared wall limit. Use null for no shared limit. The shorter applicable limit wins in Exam. |
+| `exam.wall_seconds` | Wall time per exam seed in seconds, including inference and waiting. |
+| `tick_hz` | Fallback scheduler frequency in Hz when the backend supplies no control rate. |
+| `playground.seeds` | Distinct nonnegative seeds available for playground. |
+| `exam.seeds` | Individually scored seeds, distinct and disjoint from playground. |
+| `playground.only` | Schedule playground only. |
+| `exam.separate_seeds` | Start a separate runtime per exam seed. Enabled by the built-in protocols. |
+| `tools` | Candidate tools filtered by phase and task capabilities. |
+| `model_env` | Model environment variable names passed to the policy. Supply names only. |
+| `gpus` | Distinct GPU indices or UUIDs. |
+| `runtimes_per_gpu` | Maximum concurrent runtimes per GPU. |
+| `gpu_runtime_slots` | Per-GPU caps within the global per-GPU limit. |
+| `gpu_reserve_mib` | Memory reserved on each GPU in MiB. |
+| `planner_preflight` | Include the planner in preflight. |
+| `fail_fast` | Stop early on errors in supported preflight and scheduling paths. |
+| `full_trace` | Store detailed tool arguments, receipts and images at additional disk cost. |
+| `recording.enabled` | Record evaluation video. |
+| `recording.live_preview` | Enable live recording preview. |
+| `recording.every_n_steps` | Sampling interval. The native runtime applies the scene persistence interval. |
+| `recording.python` | Optional LeRobot interpreter path. Omit for automatic discovery. |
+| `experience_only` | Transfer experience only, using skills and lessons by default. |
+| `workspace_experience` | Use workspace experience. Requires experience_only and excludes compose_experience. |
+| `compose_experience` | Combine playground branches. Requires experience_only. |
+| `playground.roots_first` | Schedule root playground tasks first. |
+| `playground.root_checkpoints` | Map root task codes to absolute playground node paths. |
+| `playground.sequences` | Lists of distinct root tasks for serial inheritance in playground-only mode. |
+| `playground.order` | Root playground order when composing experience. |
+| `playground.before_exams` | Required root playground tasks before exams when composing experience. |
+
+### Policy and permissions `policy`
+
+| Setting | Meaning |
+| --- | --- |
+| `path` | Directory containing `agent.py` or `policy.py`, relative to its declaring YAML. CLI --policy takes precedence. |
+| `params` | Custom parameter mapping passed to the policy. |
+| `cuda` | Allow the sandboxed policy to access its assigned GPU. Simulation uses gpus. |
+| `read_paths` | Additional read-only sandbox paths. |
+| `read_path_envs` | Non-secret environment variable names supplying read-only paths. |
+| `observation.fields` | Robot field allowlist. Omit to retain published fields or use an empty list to disable them. |
+| `observation.sensors` | Map sensor names or patterns to channels. Defaults permit camera RGB, depth and calibration as well as scanner results and the navigation map. |
+
+### Robot fields
+
+| `policy.observation.fields` | Runtime data |
+| --- | --- |
+| `description` | `view/description` gives joint order, units, control period, groups, action types and velocity limits. Read `exam/instruction` for the task. |
+| `qpos`, `qvel` | `robot/<robot>/qpos` and `robot/<robot>/qvel` give measured positions and velocities. |
+| `target_qpos` | `robot/<robot>/target_qpos` holds actuator position targets in the same order and shape as `qpos`. Actual positions may lag. |
+| `arms`, `chassis` | `view/arms` and `view/chassis` return arm and base state. |
+| `kinematics` | `view/kinematics` returns `kinematics_available` and `models` indexed by arm name. Use `await self.read_kinematics(arm)` to select one model. `api.robot.plan_ee` also requires `qpos` and `arms`. |
+
+`SimplePolicy` selects inputs with `api.read(keys)`. Only policies using `ObservationPolicy` use `policy.rollout_observation` for defaults.
+
+### Task graph `tasks`
+
+Codes such as `A1` match the CLI `--target` argument. Each `id` is a registered task name. The `parents` list contains prerequisite codes and is empty for roots. See the [task list](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/tasks/) when changing scenes.
+
+### Message template `prompt_template`
+
+A file path relative to the main repository root. The host fills it for the current task and phase. See [templates, variables and workspace references](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/prompts/).
+
+Check the graph with `roborsibench plan --config runs/supermarket-defaults.yml --target A1`. See the [single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) for `--runtime-launcher` and `--output`.
+
+## From permissions to a frame
+
+Each task publishes a set of readable data. The server filters robot fields and sensor keys through `policy.observation` and returns the grant during the handshake. Each read must stay within this grant. Configuration cannot expose hidden task state.
+
+**Which keys are authorized and which are returned?**
+
+```mermaid
+flowchart TD
+    A["Fields and sensors exposed by the task"] --> B["Filter by<br/>policy.observation"]
+    B --> G["api.policy_available_keys"]
+    M["Phase-specific exam/* keys"] --> G
+    G --> C{"Every requested<br/>key allowed?"}
+    D["api.read(keys)"] --> C
+    C -->|Yes| R["Return one frame"]
+    C -->|No| X["Reject the batch<br/>PERMISSION_DENIED"]
+    style R fill:#e0f5ed,stroke:#489b82
+    style X fill:#fff1df,stroke:#c58a45
+```
+
+| Decision | Setting or API |
+| --- | --- |
+| Permit robot fields and sensor keys | `policy.observation.fields` and `policy.observation.sensors` |
+| Select keys per turn | `api.read(keys)` |
+| Which camera channels can I read? | Check `sensor/<name>/…` and `view/camera/<name>` in `api.policy_available_keys` |
+| Which paths can I pass to `read`? | `self.api.policy_available_keys` includes task readings and `exam/*` |
+| Select views or extra data for one frame | `(await self.api.read(...)).result` |
+
+## Configure supermarket A1
+
+Complete [installation](https://scalelab-evolve.github.io/docs/en/docs/roboevolve/install/) and [preflight](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/install/). Use one Bash session at the RoboEvolve root. The commands write `runs/observe-a1.yml` with the robot description, current joint positions and head RGB. Run the task to verify the grant after checking the plan.
+
+```bash
+mkdir -p runs
+cat > runs/observe-a1.yml <<'YAML'
+defaults: [../plugin/RoboRSIBench/config/supermarket.yml, _self_]
+exam:
+  seeds: [2234]
+
+recording: {enabled: false}
+
+policy:
+  observation:
+    fields: [description, qpos]
+    sensors:
+      head_camera: [rgb]
+YAML
+roborsibench plan --config runs/observe-a1.yml --target A1
+```
+
+A new `policy.observation` block replaces inherited permissions in full. Setting only `fields` removes sensor access.
+
+## Verify the grant without a model
+
+Run the [model-free example](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/verify-grants/) to check actual grants and the shapes of joint positions and RGB images.
+
+## Write permission rules
+
+Tasks declare public entities in `policy_available_entity`. The evaluation config selects fields via `policy.observation`. The launcher enables requested depth for authorized cameras. Only available keys enter the final grant. Request `[rgb, depth, calibration]` for head and wrist cameras. Read depth and `view/camera/<name>` in one `api.read` call and refresh the wrist extrinsics after arm motion.
+
+- `fields` accepts `description`, `qpos`, `target_qpos`, `qvel`, `arms`, `chassis` and `kinematics`. Omit it to retain published robot fields. Set `fields: []` to clear this group.
+- `actors` selects fields by actor name, for example `actors: {cup: [pose]}`. Reading `actor/cup/pose` also requires the task to publish `actor/cup`. Actor readings default to disabled.
+- Each entry under `sensors` maps a case-sensitive name or pattern to a list of exact keys. Only entity names support `*` and `?`. Quote patterns starting with an asterisk.
+- Matching patterns contribute a union of keys. An exact name overrides every pattern. An empty list disables that sensor.
+- Camera channels include `rgb`, `depth` and `calibration`. Calibration covers `intrinsic_matrices`, `pos_w` and `quat_w_world` when available. The scanner’s `result` maps to `sensor/scanner/result`.
+
+To use the scanner in A5 and restrict camera access, replace the `sensors` mapping inside `policy.observation` with the following.
+
+```yaml
+sensors:
+  "*_camera": [rgb]
+  head_camera: [rgb, depth, calibration]
+  right_camera: []
+  scanner: [result]
+```
+
+Switch to supermarket A5 and use a fresh output directory. Check `self.api.policy_available_keys` for extra task keys. Request the scanner reading in the same frame inside `interact` when the key is available.
+
+```python
+key = "sensor/scanner/result"
+if key in self.api.policy_available_keys:
+    data = (await self.api.read(["exam/frame", key])).result
+    print(data[key])
+```
+
+## Defaults and troubleshooting
+
+`SimplePolicy` reads granted RGB and sensor results. You can [select channels per frame](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observations/).
+
+| Symptom | What to check |
+| --- | --- |
+| Configuration rejected | Check names and channels in `policy.observation.sensors`. |
+| `PERMISSION_DENIED` | Compare the request with the grant. A single unauthorized key rejects the entire batch. |
+| Camera granted but no image | Include `images` and select an authorized RGB or depth channel. Calibration alone returns no pixels. |
+| Missing `exam/frame` | Check host and SDK versions. Only playground exposes `exam/seed` and `exam/generation` |
+
+Use this custom configuration for local integration checks. Keep the prescribed configuration for official evaluations.
+
+In `interact()` use [api.read](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-read/#apiread) to select the paths to read.
+
+## Navigation maps for mobile bases
+
+Request `sensor/navigation/map` with `policy.observation.sensors.navigation: [map]`. Enable the `navigation.map` tool and grant chassis fields and navigation head camera RGB. The scene must support mapping. Setting `navigation: []` disables both the map observation and the map tool. Check the handshake keys before requesting a map.
+
+## Example · Verify grants
+
+Create `runs/observe-a1.yml` using [Configuration and grants](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observation-config/), then run the commands below from the repository root.
+
+This policy reads one frame during the A1 exam, prints permissions and array shapes, then submits `give_up`. It makes no model calls and sends no robot actions.
+
+```bash
+probe=$(mktemp -d "$PWD/runs/observe-policy.XXXXXX")
+cat > "$probe/agent.py" <<'PY'
+from plugin.RoboRSIBench.policy.base_policy import BasePolicy
+
+
+class Policy(BasePolicy):
+    async def interact(self):
+        api = self.api
+        print("KEYS", sorted(api.policy_available_keys), flush=True)
+        print("TASK_KEYS", [k for k in api.policy_available_keys if k.endswith("/result")], flush=True)
+
+        q = f"robot/{api.robot_name}/qpos"
+        rgb = "sensor/head_camera/rgb"
+        data = (await api.read(["exam/frame", q, rgb])).result
+        print("FRAME", data["exam/frame"], "QPOS", data[q].shape,
+              "RGB", data[rgb].shape, flush=True)
+        await api.give_up()
+PY
+
+trial=$(mktemp -d "$PWD/runs/observe.XXXXXX")
+roborsibench run --config runs/observe-a1.yml --target A1 \
+  --policy "$probe" --runtime-launcher "$PWD/script/launch/roboevolve-python.sh" \
+  --output "$trial/eval"
+cat "$trial/eval/exam-A1-0/agent-0.log"
+```
+
+`KEYS` includes these A1 exam paths. Use the robot name from your run.
+
+```text
+exam/frame
+exam/instruction
+exam/phase
+exam/prompts
+exam/simulation_time_s
+exam/step_budget
+exam/tools
+robot/robot/embodiment
+robot/robot/qpos
+sensor/head_camera/rgb
+view/description
+```
+
+`TASK_KEYS []` means no `/result` keys were published. `QPOS` and `RGB` have a leading dimension of 1.
+
+## Workspace initialization
+
+## Initialize a node
+
+Export `Policy` from either `policy.py` or `agent.py` in the policy directory. When both exist, the runner loads `agent.py`. Resolve read-only code from `__file__` and inherited experience from the current directory. Initialize grant-dependent state after handshake at the start of `interact`. Refresh scene-specific caches on playground reset.
+
+In a hosted coding session the workspace is mounted at `/workspace`. In the policy process use `Path.cwd()`. A reference such as `@<workspace>/prompts/embodiments.md` resolves to `prompts/embodiments.md`. Read it with `Path("prompts/embodiments.md").read_text()`. A coding session can read the policy snapshot at `/code` via `ROBORSIBENCH_CODE_DIR`. Reload assignment documents after a reset.
+
+**Which files are loaded at startup or refreshed on reset?**
+
+```mermaid
+flowchart TD
+    A["Runner starts a node"] --> C["Read-only code<br/>code/agent.py | policy.py"]
+    A --> W["Input version or empty state<br/>workspace/"]
+    C --> P["Construct policy and handshake"]
+    W --> I
+    I --> M["Load saved experience"]
+    P --> I["Enter interact()"]
+    I --> L["Read current prompts and resources"]
+    M --> D["Decide using memory and observations"]
+    L --> D
+    D -->|Playground retry keeps memory| L
+    D -->|Submit playground| S["Freeze inheritable files"]
+    style S fill:#e0f5ed,stroke:#489b82
+```
+
+```python
+from pathlib import Path
+from plugin.RoboRSIBench.policy.base_policy.agent import SimplePolicy
+
+class Policy(SimplePolicy):
+    async def interact(self):
+        self.code = Path(__file__).resolve().parent
+        self.workspace = Path.cwd()
+        self.params = self.policy_config.get("params") or {}
+        memory = self.workspace / "strategy.txt"
+        self.strategy = memory.read_text(encoding="utf-8") if memory.exists() else ""
+        self.instruction = (self.workspace / "prompts/instruction.md").read_text(encoding="utf-8")
+        await super().interact()
+```
+
+This snippet keeps the model-backed default loop. For a model-free example use the [custom loop](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/interaction/). Launch with the policy directory and config from [quickstart](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) after any required [service checks](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/services/).
+
+**Sandbox boundary.** The [client runner](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/policy/runner.py) connects to the server and applies Landlock and seccomp before importing the entry module. The restrictions cover module imports, top-level code and policy execution. The host runs built-in `model.coding` sessions in a separate environment.
 
 The policy's working directory, `Path.cwd()`, is the writable workspace. The prefix `@<workspace>/` in prompts denotes a path relative to this directory. The host assigns the physical paths at runtime. The following tree shows the logical layout.
 
 ```text
 code/
-  agent.py
+  policy.py
 workspace/
   prompts/
     protocol.md
@@ -265,13 +687,73 @@ workspace/
 | Workspace files such as `Path("playground-count.txt")` | Read and write notes, skill scripts and parameters | Preserved across Playground retries and passed along the `source` chain after submission |
 | Process variables and temporary directories | Transient images, plans and caches | Local to the current process and unsuitable for cross-node transfer |
 
-**Experience persistence.** The `finalize()` method in section 1 writes a counter to the workspace. A downstream node can check for the file and read it with `Path("playground-count.txt").read_text()` before its first decision. The same mechanism supports skill parameters, preconditions and verification results. Save important changes promptly to prevent data loss on interruption.
+**Experience persistence.** The `submit()` method in [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) writes a counter to the workspace. A downstream node can check for the file and read it with `Path("playground-count.txt").read_text()` before its first decision.
+
+The same mechanism supports skill parameters, preconditions and verification results. Save important changes promptly to prevent data loss on interruption.
 
 **Data access.** The policy may use only current task materials, authorized observations and permitted experience. Hidden poses, evaluator code, expert trajectories and records from other runs are excluded.
 
-### Prompt files and task constraints
+[Inspect inherited files](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/inheritance/)
 
-The host renders five documents from [platform templates](../config/prompts/platform) using the current scene, robot, sensors and evaluation phase. The preview command uses a sample configuration. The workspace files are authoritative at runtime.
+## Prompts and model inputs
+
+In these examples, `api` refers to [`self.api`](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/client/) inside `Policy`.
+
+## Configure a message template
+
+Save this evaluation file as `runs/my-lab.yml` in the main repository. `defaults` resolves from the declaring file. The top-level `prompt_template` and the phase files inside the template resolve from the main repository root regardless of the launch directory. Use nonempty UTF-8 files inside the repository. Absolute paths and symlinks escaping the repository are rejected.
+
+```yaml
+defaults: [../plugin/RoboRSIBench/config/lab.yml, _self_]
+prompt_template: runs/my-template.yml
+```
+
+`runs/my-template.yml`
+
+```yaml
+system: |-
+  Use only the listed tools.
+
+  {protocol}
+task: |-
+  {instruction}
+
+  {environments}
+
+  {embodiments}
+
+  {sensors}
+# phase_instructions:
+#   playground: runs/playground.md
+#   exam: runs/exam.md
+```
+
+## Substitution rules
+
+The host snapshots the template and phase files in the run plan. At startup and after each Playground reset, it generates five documents for the current attempt and fills `system` and `task`. Both fields must be nonempty strings.
+
+| Placeholder | Value |
+| --- | --- |
+| `{protocol}` | Current `protocol.md` followed by a blank line and the optional role text for this phase |
+| `{instruction}` | Current `instruction.md` with public resource references |
+| `{environments}`, `{embodiments}`, `{sensors}` | Full contents of each corresponding Markdown file |
+| `{task_name}`, `{phase}` | Task code such as `A1` and either `playground` or `exam` |
+| `{max_steps}`, `{finalize_seconds}` | Current phase's `steps_limit` and the shared review time in seconds |
+
+Substitution runs once. Braces inside the task text stay intact. Escape literal braces in the main template with `{{` and `}}`, as in `{{"tool":"done"}}`. Unknown variables fail on load. Optional `phase_instructions` select a Markdown file per phase. Role text expands only `{task_name}`, `{max_steps}` and `{task_instruction}`. The last becomes `See @<workspace>/prompts/instruction.md`. Leave other JSON and code unescaped.
+
+`(await api.read("exam/prompts")).result` returns the composed `system`, `task`, `protocol`, `task_name` and `task_includes_instruction`. This example embeds the protocol in `system`. When the flag is true, `task` already contains the instruction document. Read `exam/instruction` for the task text alone. Playground also returns `finalize` and may include `experience_dirs` for composed experience.
+
+## Workspace references and images
+
+- `@<workspace>/prompts/instruction.md` tells a model where to read a file. It does not inline text or attach an image. From the policy working directory, use `Path("prompts/instruction.md")`.
+- `prompts/task.json` contains `instruction`, `resources`, `image_paths`, `generation` and optionally `scene`. The `resources` list contains relative paths to files or directories such as `resources/item.png`. The instruction document normalizes these paths, `./resources/…` and already qualified references to `<workspace>/resources/…`. Unmentioned files appear under `Public references`.
+- `image_paths` lists every reference image in attachment order. Use `Path(name).read_bytes()` to read the original files. For each handle and generation, `api.model.coding` automatically appends references after caller images on the first successful turn. Pass images explicitly to `api.model.call` as needed.
+- The host maintains read-only `prompts/` and `resources/`. Read them again after a reset. Save experience in your own workspace files.
+
+## Prompt files and task constraints
+
+The host renders five documents from [platform templates](https://github.com/Scalelab-Evolve/RoboRSIBench/tree/main/config/prompts/platform) using the current scene, robot, sensors and evaluation phase. The preview command uses a sample configuration. The workspace files are authoritative at runtime.
 
 ```bash
 python plugin/RoboRSIBench/core/prompts/compose.py plugin/RoboRSIBench/config/prompts/examples/supermarket.json
@@ -297,9 +779,37 @@ python plugin/RoboRSIBench/core/prompts/compose.py plugin/RoboRSIBench/config/pr
 
 Continuous constraints require evidence over time. The policy can update its record after each observation and use it in subsequent decisions and final review.
 
-### External model service lifecycle
+## Model input construction
 
-The operator manages the lifecycle of external model services. In the SAM example, the service script and policy share `ports.json` in the policy directory. Port configuration, service startup and the health check precede evaluation. During evaluation the policy sends inference requests directly to SAM.
+In `interact()` collect platform documents, task resources and current observations as needed. Label reference and live images separately and refresh them after a reset.
+
+```python
+api = self.api
+import json
+from pathlib import Path
+
+docs = {p.name: p.read_text(encoding="utf-8") for p in Path("prompts").glob("*.md")}
+info = json.loads(Path("prompts/task.json").read_text(encoding="utf-8"))
+references = [Path(name).read_bytes() for name in info["image_paths"]]
+state = (await api.read(["exam/prompts", "exam/step_budget", "exam/frame"])).result
+print(info["instruction"], state["exam/step_budget"])
+```
+
+## Decision prompts in SimplePolicy
+
+[agent.py](https://github.com/Scalelab-Evolve/RoboRSIBench/blob/main/policy/base_policy/agent.py) reads `system` and `task` from `exam/prompts` each turn. When `task_includes_instruction` is true, it omits the separate `exam/instruction` to avoid repeating the task. It sends observations and a summary of the last action or error as JSON, with images attached to the same Codex session.
+
+Each turn returns one `action` or `status`. The policy reads again after acting. On a frozen frame it accepts only `done` or `give_up`. Custom policies can change decision prompts in `interact()` and save experience in `submit()`.
+
+## Start third-party services
+
+**All Codex calls must go through the evaluation host.** The benchmark cannot meter tokens for calls that bypass the host. [Model calls and usage](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/models/)
+
+The operator manages the lifecycle of external model services. In the SAM example, the service script and policy share `ports.json` in the policy directory.
+
+Port configuration, service startup and the health check precede evaluation. During evaluation the policy sends inference requests directly to SAM.
+
+**Starting and calling an external service**
 
 ```mermaid
 sequenceDiagram
@@ -329,192 +839,364 @@ sequenceDiagram
 | Policy | Read the submitted port configuration via `Path(__file__).with_name("ports.json")`. Send requests using the service protocol, handle timeouts, meter requests and act on results |
 | Exam Server | Launch and reap clients, simulate, account and score. It does not launch, restart or stop external services for the policy |
 
-`policy.cuda` controls direct GPU access by the policy process. The service script selects its own device, so the policy may use `policy.cuda: false` when SAM runs on a GPU. External inference uses a separate HTTP interface. The built-in `model.open` and `model.coding` tools manage coding sessions. See [External model service setup](#appendix-external-model-service-setup) for the full procedure.
+`policy.cuda` controls direct GPU access by the policy process. The service script selects its own device, so the policy may use `policy.cuda: false` when SAM runs on a GPU.
 
-### Policy API and hooks
+External inference uses a separate HTTP interface. The built-in `model.open` and `model.coding` tools manage coding sessions. See [External model service setup](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/service-setup/) for the full procedure.
 
-| Integration requirement | Interface and behavior |
-| --- | --- |
-| Return one decision per observation | Override `async decide(self, observation, images)`. The base class loops, translates and dispatches decisions |
-| Record tool results | Implement the synchronous `on_tool_result(self, observation, tool, args, result)` callback for successful tool calls in the default loop |
-| Custom observation, action and retry scheduling | Override `async interact(self)` and call `self.interface` directly. Retain `BasePolicy.run()` to receive phase changes |
-| Save Playground experience or review evidence at the exam limit | Implement `async finalize(self)` and `async on_exam_finalizing(self, notice)` respectively, as described in section 3 |
+## Changing ports and resuming
 
-During initialization, `handshake()` calls `configure_observation({})` (`observe.configure`) to obtain observation grants. Subsequent requests select subsets of the `fields` and `cameras` in `self.granted_observation` without renegotiating access. In the examples, `api` denotes `self.interface`, an instance of [PolicyClient](../core/interface/wire.py).
+Keep `ports.json` unchanged during a run. Restart the service and use a fresh output directory after changing a port. A resumed run still expects the port in the original snapshot.
 
-### Decision loop within an attempt
+Try the [two-terminal SAM example](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/service-setup/) or continue to [runtime keys](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/observations/). Record each external inference attempt with [api.model.request](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-model/#apimodelrequest).
 
-1. **Observe.** Identify the target, terminal conditions and continuous constraints. Read the available views, joint state and tool list.
-2. **Act.** Submit one target or a control sequence. Check the executed frame count in the receipt. Simulation can advance during both execution and inference.
-3. **Verify.** Compare a fresh observation with the task constraints. Continue, retry during the Playground phase or submit a result. The hidden Check, live score and success flag are unavailable during the attempt.
+For [ASPIRE](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/aspire/), check out the pinned revision and configure the shared SAM3 and Contact-GraspNet ports.
 
-For supermarket B1, verification covers the drink's identity, clearance from the cooler, grasp stability and the upright position of the remaining drinks. Gripper closure alone cannot establish these conditions.
+## Connect ASPIRE
 
-### Observations and decisions
+ASPIRE is an optional policy distributed with RoboRSIBench. Its worker builds a program in blocks, executes them and uses observations and errors to revise the program. During Playground a coordinator reviews the evidence and records reusable skills. Each Exam seed receives an independent copy of its assigned frozen version.
 
-On each turn, `BasePolicy` calls `await self.decide(observation, images)`. Return a dictionary with `tool` and `args`. The base class sends the request. The next turn receives the reply or error through `self.last_result`, initially `None`.
+Running the policy uses Codex and may incur charges. Open sessions through the host with `api.model.open` and continue them with `api.model.coding` so the benchmark can count tokens. Use `plan` to inspect the schedule without a model.
 
-| Input | How to use it |
-| --- | --- |
-| `phase`, `instruction`, `tools` | Read the current phase, goal and available tools. Use only the advertised tools and public observations. |
-| `joint_names`, `qpos`, `action_types` | Construct targets in the advertised joint order. Check available control groups, action types and widths for this robot. |
-| `step_budget` | Check `limit`, `used` and `remaining`. Each executed control frame costs one step. Simulation can advance during observation and inference. Both count toward the wall time limit. |
-| `attachments`, `images` | Pair them by index and decode by `camera`, `field` and `format`. The default request prefers head-camera RGB. Check `self.granted_observation` for permissions. |
+## Verify the revision and entry point
 
-**Position control example.** The policy implements `predict` to accept the current observation and RGB data indexed by camera name and return a single position target in `joint_names` order. The snippet covers action generation only. A complete policy also implements termination logic.
+Complete [installation and preflight](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/install/), then start at the RoboEvolve root. Initialize the pinned ASPIRE checkout. The service bootstrap handles provider dependencies separately.
 
-```python
-async def decide(self, observation, images):
-    rgb = {
-        meta["camera"]: data
-        for meta, data in zip(observation.get("attachments", []), images, strict=True)
-        if meta["field"] == "rgb"
-    }
-    q = await self.predict(observation, rgb)
-    return {"tool": "action", "args": {"qpos": q, "steps": 1}}
+```bash
+bench=plugin/RoboRSIBench
+git submodule update --init -- "$bench"
+git -C "$bench" submodule update --init -- policy/aspire/upstream
+git -C "$bench/policy/aspire/upstream" rev-parse HEAD
+python -m pip install -e "./$bench[aspire]"
+roborsibench plan --protocol direct --scene supermarket --target A1
 ```
 
-### Camera selection and same-frame reads
+Check that the revision matches [fa00f0e](https://github.com/NVlabs/ASPIRE/tree/fa00f0ef2bc1d91d594b9aa502c22133c9f538f7). The entry point `policy/aspire/policy.py` exports `Policy(BasePolicy)`. Pass its directory to `--policy`. Keep `upstream`, `aspire_runtime`, `prompts` and `ports.json` together. Store service environments, weights and run directories outside the policy.
 
-Set custom parameters under `policy.params` in a local configuration and read them via `self.policy_config.get("params", {})`. Use `policy.rollout_observation` for the default `fields` and `include`. Grant camera channels in `policy.observation.sensors` and select views per frame with `self.observe(cameras=...)`. Keep credentials outside the configuration and policy directory.
+## Start the providers manually
 
-In a custom loop, select views as needed. This helper prefers the head camera and falls back to the first available RGB view. If no view is available it still reads state. Use `task_keys` for additional authorized data returned in `task_observations`.
+Both clients and services read `policy/aspire/ports.json`. The defaults are `8114` for `sam3` and `8115` for `contact_graspnet`. Choose two different available ports before starting the services and creating the evaluation snapshot. The operator owns both processes.
 
-```python
-async def read_view(self):
-    grant = self.granted_observation
-    rgb = [name for name, spec in grant["cameras"].items() if spec.get("rgb")]
-    head = next((name for name in rgb if grant["cameras"][name].get("role") == "head"), None)
-    camera = head or next(iter(rgb), None)
-    return await self.observe(
-        fields=[key for key in ("description", "qpos") if key in grant["fields"]],
-        cameras={camera: ["rgb"]} if camera else {},
-        include=["images", "step_budget"],
-        task_keys=self.task_observation_keys(),
-    )
+Run `bootstrap.sh` in a Python 3.12 GPU environment. By default it reuses CUDA, PyTorch, TorchVision, Open3D, NumPy, SciPy, OpenCV and FastAPI from that environment. It prepares a separate checkout and dependencies under `.cache/aspire`. If you set `ASPIRE_HOME`, use the same absolute path in all terminals. To use the upstream locked environments, run `bootstrap.sh --frozen` and export `ASPIRE_FROZEN=1` in both service terminals.
+
+```bash
+bash plugin/RoboRSIBench/policy/aspire/services/bootstrap.sh
 ```
 
-One local A1 run returned `{"camera":"head_camera","field":"rgb","shape":[480,640,3],"format":"png"}` as an attachment descriptor. Camera names and dimensions depend on the task. Decode by `format`, using `PIL.Image.open(io.BytesIO(data))` for RGB PNGs or `numpy.load(io.BytesIO(data), allow_pickle=False)` for depth NPYs. Match `camera_info` to the same camera and frame when using calibration.
+Replace the checkpoint path with your authorized local SAM3 weights. Run each server in its own foreground terminal. Run the check in a third terminal. It performs real GPU inference for segmentation and grasp detection. Verify that it returns masks and grasp candidates. Leave both servers running.
 
-| Call | Result and use |
+```bash
+bash plugin/RoboRSIBench/policy/aspire/services/start.sh sam3 --gpu 0 --checkpoint /path/to/sam3.pt
+```
+
+```bash
+bash plugin/RoboRSIBench/policy/aspire/services/start.sh contact_graspnet --gpu 0
+```
+
+```bash
+python plugin/RoboRSIBench/policy/aspire/services/check.py --source "${ASPIRE_HOME:-.cache/aspire}/source"
+```
+
+## Run a single task and inspect transfer
+
+Prepare the [recorder](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/runs/) and host gateway. Choose a new output directory. The commands below run Direct on supermarket A1, then preview Transfer for B1. Confirm that A1 and A2 precede the B1 exam. Use a fresh output directory when launching that protocol.
+
+```bash
+roborsibench run --protocol direct --scene supermarket --target A1 \
+  --policy plugin/RoboRSIBench/policy/aspire \
+  --runtime-launcher "$PWD/script/launch/roboevolve-python.sh" \
+  --output "$PWD/runs/aspire-a1"
+roborsibench inspect "$PWD/runs/aspire-a1/direct/supermarket"
+roborsibench plan --protocol transfer --scene supermarket --target B1
+```
+
+## Audit a run
+
+- **Inputs and permissions**. After handshake, inspect `api.policy_available_keys`. The five task documents live in `prompts/` and reference images in `resources/`. The read-only `/code/prompts/` contains coordinator and worker instructions. Use the current grant to discover robots and sensors.
+- **Planning and execution**. The adapter requests `api.robot.plan_ee` and `api.robot.plan_motion` from the host. Planning considers static geometry. Send trajectories and chassis commands separately with `api.action`, then check the receipt and the next observation.
+- **Experience and submission**. Inspect the sources and dependencies in `plan.json`. Verify the skills submitted during Playground and check which ones the downstream program actually used. In Exam, the policy must declare `done` and satisfy the final Check.
+- **Metering**. Inspect `model-usage.json` under the scene output directory. Host calls appear in `by_source.gateway`. External attempts reported through `api.model.request` appear in `by_source.policy`. Avoid counting gateway calls twice. See [the metering API](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-model/).
+
+If a provider fails, check the port, weights and dependencies. After changing ports, restart both services and create a new evaluation snapshot. Press Ctrl+C in each server terminal when finished.
+
+## Runtime keys
+
+## Inspect the grant
+
+After the handshake, `api.policy_available_keys` lists all readable robot, sensor, task and `exam/*` metadata paths. Use `(await api.read("exam/tools")).result` to list available tools.
+
+```python
+api = self.api
+print(api.policy_available_keys)
+q = f"robot/{api.robot_name}/qpos"
+keys = ["exam/frame", "exam/tools", "exam/step_budget"]
+keys.extend(k for k in (q, "sensor/head_camera/rgb", "sensor/head_camera/depth",
+                       "sensor/scanner/result") if k in api.policy_available_keys)
+frame, ref = (await api.read(keys, capture_ref=True)).result
+for k in keys:
+    v = frame[k]
+    print(k, (v.shape, v.dtype) if hasattr(v, "shape") else v)
+```
+
+## Metadata
+
+| Path | Return value |
 | --- | --- |
-| `obs, images = await self.observe(...)` | The base class assembles one frame via `observation.read` and accepts `task_keys`. Omit selection arguments for the default configuration |
-| `obs, media = await api.observe(include=["step_budget"])` | Calls `observe` directly. For extra task keys use the previous method or read by key |
-| `budget = await api.read("exam/step_budget")` | A single key returns its value. Check `api.policy_available_keys` first |
-| `data, ref = await api.read(["exam/frame", "exam/step_budget"], capture_ref=True)` | A key list yields a same-frame dictionary and a reference. Read that frame again with `await api.read("exam/frame", ref=ref)` |
-| `packet, blobs = await api.read(keys, encoded=True)` | Keep the original packet and binary attachments for custom decoding |
+| `exam/phase` | `"playground"` or `"exam"` |
+| `exam/frame` | `int` control frame |
+| `exam/simulation_time_s` | `float` simulation seconds |
+| `exam/instruction`, `exam/prompts` | Instruction `str` and prompts `dict` |
+| `exam/tools` | `list[str]` varying by phase |
+| `exam/step_budget` | `dict` with integer `limit`, `used` and `remaining` |
+| `exam/seed`, `exam/generation` | Playground-only seed and attempt number, both `int` |
 
-### Model input construction
+## Native values and derived views
 
-`Policy.build_inputs` assembles task materials, observations and the previous tool result without making a model request. Call it from `decide` with `await self.build_inputs(observation)`.
+These are common paths. Substitute current names and check grants first. Native arrays include a leading environment dimension with one row for this policy.
 
-```python
-async def build_inputs(self, observation):
-    api = self.interface
-    docs = api.load_platform_prompts()
-    info = await api.task_info()
-    manifest, references = await api.call("resource.images")
-    messages = self.prompt_adapter.messages(
-        observation, purpose="decision", previous_result=self.last_result
-    )
-    return docs, info, messages, manifest, references
+| Path | Contents |
+| --- | --- |
+| `robot/<robot>/qpos`, `qvel`, `target_qpos` | Joint positions, velocities and targets of shape `[1,D]` |
+| `robot/<robot>/link/<link>/pose`, `robot/<robot>/chassis/pose` | Native link and base poses when granted. Use the actual link names in the grant |
+| `view/description` | Joint names, action groups and control period. See `robot/<robot>/embodiment` for the native description |
+| `view/arms`, `view/chassis`, `view/kinematics` | Authorized arm, chassis and kinematic views as dictionaries |
+| `sensor/<name>/rgb`, `sensor/<name>/depth` | RGB is `uint8 [1,H,W,3]`. Depth follows sensor shape. Request both keys together for RGBD |
+| `view/camera/<name>` | Calibration view. Native calibration keys include `intrinsic_matrices`, `pos_w` and `quat_w_world` |
+| `sensor/scanner/result` | Scanner readings. Find task-specific keys with `self.api.policy_available_keys` |
+
+## Use encoded attachments
+
+**Read a single frame and retrieve its encoded attachments**
+
+```mermaid
+sequenceDiagram
+    participant P as Policy
+    participant H as Host
+    P->>H: read(keys, capture_ref=True)
+    H->>H: Authorize all keys and pin selected fields
+    H-->>P: Frame values and ref
+    Note over P,H: Simulation may advance
+    P->>H: read(keys, ref=ref, encoded=True)
+    H-->>P: packet, blobs
+    P->>P: Look up blobs by item index
 ```
 
-- `api.load_platform_prompts()` synchronously returns the five texts keyed by filename. `await api.task_info()` calls `task.info` for the current `instruction`, `resources`, `policy_available_keys` and other metadata.
-- `resource.images` returns a reference manifest and binary attachments. Pair `manifest["images"]` with `references` in order. Tasks without reference images return empty lists. Live views arrive in `images` paired with `observation["attachments"]`. Label reference and live images separately for a multimodal model.
-- `observation["prompts"]` includes platform text such as `system` and `task`. The default decision view adds `decision` guidance. `messages` produces two text messages. The `system` message describes rules and tools. The `user` JSON contains task materials, current observations and the previous tool result. Send images through the model's image channel.
-- Use `purpose="role", role_instructions="..."` to give a subrole specific instructions, such as asking a reviewer to list evidence and unknowns for each constraint. `purpose="finalize"` is for Playground wrap-up only. See the [message builder](../policy/base_policy/prompts.py) and [policy prompts](../policy/base_policy/prompts.yml).
-- Use `generation` to distinguish attempts. Cache documents and reference images within one generation. When a new attempt starts, discard old frame references, target locations and plans, and reload task materials, resources and observations. The same `seed` can occur in multiple generations.
+```python
+response = await api.read(keys, ref=ref, encoded=True)
+packet, blobs = response.result, response.attachments
+for key, item in packet["items"].items():
+    if "index" in item:
+        payload = blobs[item["index"]]
+        print(key, item["format"], len(payload))
+```
 
-### Role prompts in the bundled policy
+A batch reads one frame. Simulation can advance between separate calls. Reuse a reference only for pinned fields. Refresh the workspace inputs and frame after a reset. See [read return forms](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-read/#apiread).
 
-The [bundled policy](../policy/base_policy/agent.py) defines [four role prompts](../policy/base_policy/stages.yml) for planning and execution in the Playground and Exam phases. The roles and filenames below are specific to this implementation. Custom policies may use different learning methods and storage formats.
+## Model calls and usage
 
-| Stage | Prompt and inputs | Output and destination |
-| --- | --- | --- |
-| Propose in the Playground | `practice.propose` receives observations, scored procedures and notes | Suggest a short procedure with observable cues, actions and a verification step. The policy converts the model's text `FINISH` into a `finish` tool call |
-| Act in the Playground | `practice.act` receives the procedure, latest observation, previous result and notes | Select one tool per turn. Save optional `notes` to `practice-notes.txt`. On settlement, `on_tool_result` appends `procedure`, `closed_by` and `score` to `experience.json`, clears the current plan and returns to the proposal stage |
-| Plan in the exam | `exam.plan` receives the seed's initial observation, inherited procedures and notes | Select and adapt relevant experience. Plan directly from the current observation when none applies |
-| Act in the exam | `exam.act` receives the plan, notes, current observation and previous result | Return one `{"tool": "...", "args": {}}` per turn. Adjust actions to the evidence and eventually declare `done` or `give_up` |
+**Route every Codex request through the evaluation host.** Use `model.call` for inference or `model.open` and `model.coding` for coding sessions. Launching Codex independently or contacting its upstream API directly bypasses the benchmark’s token meter.
 
-**Example reviewer prompt**
+**Who sends and meters a model request?**
 
-> Check target identity, end state and continuous constraints against the instruction. For each, list visible evidence and remaining uncertainties. If evidence is missing, state what the next observation should establish.
+```mermaid
+flowchart TD
+    A{"Which service?"}
+    A -->|Host gateway| H["model.call<br/>model.responses<br/>model.open + model.coding"]
+    H --> G["Host sends and meters the request"]
+    A -->|External service| B["Create with model.request<br/>Enter request.attempt per send"]
+    B --> R["Policy calls the running service"]
+    R --> F["Report the outcome on exit"]
+    G --> I["by_source.gateway"]
+    F --> J["by_source.policy"]
+    I --> U["model-usage.json"]
+    J --> U
+    style U fill:#e0f5ed,stroke:#489b82
+```
 
-The policy uses the review as input, selects an advertised tool and submits `done` when it judges the task complete. The host independently evaluates the terminal scene with Check.
+Policies can run without Codex. Operators still start independent services such as SAM. Wrap those requests in `request.attempt()`. Self-reported usage cannot replace host metering for Codex.
 
-### Model interfaces and accounting
+In these examples, `api` refers to [`self.api`](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/client/) inside `Policy`.
 
-Policies can run without Codex. Operators still start independent services such as SAM. Wrap those requests in `api.model_attempt(...)`. Self-reported usage cannot replace host metering for Codex.
-
-**Model calls may incur charges.** Both default decisions and exam finalization can trigger model requests. Model-free operation requires overriding `decide` and `on_exam_finalizing` or providing a model-free interaction loop and finalization hook.
+**Model calls may incur charges.** `SimplePolicy` uses hosted Codex. Implement `BasePolicy.interact()` for a model-free loop.
 
 | Purpose | Interface and behavior |
 | --- | --- |
-| Hosted Codex inference | `await self.ask_model(observation, images, purpose="decision", previous_result=self.last_result)` sends messages and RGB images via `model.call`. Decision mode requests JSON |
-| Coding session | `handle = await api.open_coding_session(role="policy", agent="codex")` uses `model.open`. Continue with `await api.coding_turn(handle, prompt, images=())` via `model.coding`. The host must have the corresponding model configured |
-| External model service | Wrap each actual request in `async with api.model_attempt(request_id=..., role=..., model=..., attempt=...) as report`. The context manager calls `model.begin` and `model.report`. Increment `attempt` for retries of the same request |
-| Program and verification log | `await api.record("program", details)` or `await api.record("verification", details)` calls `policy.record`. These events support review. Submission and scoring follow section 3 |
+| Hosted inference | `(await api.model.call(text="Review the image", images=images)).result` |
+| Coding session | `handle = (await api.model.open(role="policy", agent="codex")).result` uses `model.open`. Continue with `await api.model.coding(handle=handle, prompt=prompt, images=())` via `model.coding`. The host must have the corresponding model configured |
+| External model service | Create `request = api.model.request(role="vision", model="local-sam")`. Use `async with request.attempt() as report` per send. Reuse the object for retries and the SDK increments the counter |
+| Program and verification log | `await api.policy.record("program", details)` or `await api.policy.record("verification", details)` calls `policy.record`. These events support review. Submission and scoring follow [submission and scoring](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/submission/) |
 
-Inspect `model-usage.json` in each campaign directory. `by_source.gateway` contains host-metered usage. `by_source.policy` contains self-reported usage. Omit `api.model_attempt(...)` for Codex calls already metered by the host to avoid counting them twice.
+Inspect `model-usage.json` in each campaign directory. `by_source.gateway` contains host-metered usage. `by_source.policy` contains self-reported usage. Omit `request.attempt()` for Codex calls already metered by the host to avoid counting them twice.
 
 For an external service, populate `report["provider_request_id"]` and `report["usage"]` before leaving the context. Usage can include `input_tokens` and `output_tokens`. Omit unknown counts. Keep secrets out of logs.
 
-### Actions and receipts
+[Set up an external inference service](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/services/)
 
-Send a joint target as `{"tool": "action", "args": {"qpos": q, "steps": 1}}`. Supply `q` as a list ordered by `joint_names`, in radians for revolute joints and metres for prismatic joints. A matching boolean `valid_mask` selects a subset of joints. A sequence of shape `[T, D]` supplies T control frames.
+[See all model options, return types and metering examples](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-model/)
 
-For native control groups, use `args.groups` instead of top-level `args.qpos`. Use `chassis/twist` only when advertised by the mobile robot. Velocities are in metres per second and radians per second. Velocity targets can persist. Send zero velocity to stop.
+## Actions and receipts
 
-```json
-{"tool":"action","args":{"groups":{"chassis":{"action_type":"twist","values":[0,0]}},"steps":1}}
-```
+## Verify one control step
 
-| Name | Arguments and availability |
-| --- | --- |
-| `move_ee` | Return it only if listed in the `tools` passed to `decide`. Choose an `arm`, an absolute environment-frame `pose` as `[x,y,z,w,qx,qy,qz]` with position in meters, `gripper` from 0 closed to 1 open, and optional `steps`. The [adapter](../policy/base_policy/adapter.py) converts it to `action`. Use native tools when calling `api.call` directly |
-| `navigation.map` | Send `{}` to get metadata and a PNG of the explored area. The default loop stores map attachments in `self.navigation_images` separately from live camera images |
-| `navigation.velocity` | Supply body-frame `vx`, `wz` and a positive integer `steps`. Set `wz=0` to drive straight or `vx=0` to turn in place. Check `velocity_limits` and observe again after stopping |
-| `await api.call(tool, args)` | Returns `(result, media)`. The type of `result` depends on the tool. Playground settlement returns a numeric progress score by default |
-
-### Custom interaction loop
-
-**Integration steps**
-
-1. Add `build_inputs`, `read_view` and the following `interact` method to the `Policy` class from section 1. Retain `finalize` and `on_exam_finalizing`.
-2. Run the single-task command from section 1 with a new `--output` directory.
-
-The custom `interact` replaces the default loop and bypasses automatic calls to `decide`. The example holds the current joint positions for one control step before declaring `give_up`.
+Call `api.action` inside `interact()`. Hold for one step and read the terminal frame.
 
 ```python
-async def interact(self):
-    from uuid import uuid4
-
-    api = self.interface
-    obs, images = await self.read_view()
-    docs, info, messages, manifest, refs = await self.build_inputs(obs)
-    print(list(docs), info["instruction"], len(images), len(refs))
-    if "action" in obs["tools"] and obs.get("qpos") and obs["step_budget"]["remaining"]:
-        req = uuid4().hex
-        receipt, _ = await api.action(
-            qpos=obs["qpos"], steps=1, request_id=req, read_keys=["exam/frame"]
-        )
-        frame = await api.read("exam/frame", ref=receipt["observation_ref"])
-        print(receipt["executed_steps"], frame, (await api.request_status(req))["status"])
-
-    if obs["phase"] == "practice":
-        settled, _ = await api.call(
-            "give_up", {"seed_mode": "same", "include_settled_attempt": True}
-        )
-        print(settled)
-        await self.submit({"status": "give_up", "generation": settled["generation"]})
-        return
-
-    reply, _ = await api.call("give_up", {"seed_mode": "same"})
-    print(reply)
+api = self.api
+key = f"robot/{api.robot_name}/qpos"
+q = (await api.read(key)).result
+receipt = (await api.action(qpos=q[0].tolist(), steps=1)).result
+print(receipt["executed_steps"], receipt["budget_after"])
+end = (await api.read(key, ref=receipt["observation_ref"])).result
 ```
 
-**Playground-only run.** Copy the configuration from section 1 to `runs/playground-a1.yml`. Add `practice_only: true` under `exam` at the same level as `recording`. For A1, set `--config` to the new file and specify a new `--output` directory.
+## Arm and base control
+
+Choose exactly one of `qpos` and `groups`. Check `view/description` for joint order and groups. Use [robot.plan_ee](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-action/#apirobotplan_ee) for a single joint target. To account for static obstacles, plan a trajectory with [robot.plan_motion](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-action/#apirobotplan_motion), check the remaining step budget and pass the returned `groups` to `api.action`.
+
+**From control targets to one action interface**
+
+```mermaid
+flowchart TD
+    Q["Joint positions"] --> J["qpos"]
+    E["EE pose"] -->|Plan first| K["api.robot.plan_ee"]
+    E -->|Native EE group| G["groups"]
+    K -->|Solved| G
+    E --> M["api.robot.plan_motion"]
+    Q --> M
+    M --> G
+    B["Base velocity"] --> T["chassis / twist"]
+    T --> G
+    J --> A["api.action"]
+    G --> A
+    A --> R["Check executed steps<br/>Read end-frame ref"]
+    style A fill:#e0f5ed,stroke:#489b82
+```
+
+Drive straight or turn in place on each mobile base frame. Check limits, stop explicitly and read the map again. Velocity can persist during reasoning and reads.
+
+```python
+if "navigation.map" in (await api.read("exam/tools")).result:
+    info = (await api.navigation.map()).result
+    w = min(0.1, info["velocity_limits"]["angular_rad_s"])
+    await api.action(groups={"chassis": {"action_type": "twist", "values": [0, w]}}, steps=2)
+    await api.action(groups={"chassis": {"action_type": "twist", "values": [0, 0]}})
+    response = await api.navigation.map()
+    info, maps = response.result, response.attachments
+```
+
+[Action parameters and receipts](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-action/) · [Request status and errors](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-runtime/)
+
+## Action receipt fields
+
+| Field | Meaning |
+| --- | --- |
+| `requested_steps`, `admitted_steps`, `executed_steps` | Requested, budget-admitted and executed control steps |
+| `budget_before`, `budget_after` | Action budget before and after execution |
+| `start_frame`, `end_frame` | First and last frame of the action interval |
+| `observation_ref` | Reference for reading the observation at action completion |
+
+By default, `capture_ref=True` saves the authorized observations at action completion. Use `(await api.read(keys, ref=receipt["observation_ref"])).result` to retrieve specific fields. Set `capture_ref=False` to skip the capture and storage cost on ordinary actions. Budget exhaustion still freezes a review frame.
+
+## Tool errors
+
+Import `ToolError` from `plugin.RoboRSIBench.policy.base_policy` and handle `exc.reply["code"]` inside `interact()`.
+
+When an action was sent and the receipt channel is available, look up the original request. The lookup does not repeat the action.
+
+**What if the action outcome is uncertain?**
+
+```mermaid
+flowchart TD
+    S["Keep the original request_id"] --> Q["api.request.status"]
+    Q -->|pending| P["Wait and query again"]
+    P --> Q
+    Q -->|completed| C["Check errors and executed steps"]
+    Q -->|unknown / expired| U["Execution is uncertain"]
+    C --> V["If still readable, inspect<br/>the scene before deciding"]
+    U --> V
+    style U fill:#fff1df,stroke:#c58a45
+```
+
+| Error code or condition | Handling |
+| --- | --- |
+| `PERMISSION_DENIED` | Narrow the request to the current phase, authorized keys and cameras |
+| `FRAME_EXPIRED` | Read a fresh frame and verify the target again. Discard the old reference |
+| `STEP_LIMIT` | Check executed steps and finish using the frozen frame |
+| `SCENE_READ_ONLY` | The scene is frozen. Review the evidence and declare an outcome |
+| Action sent with uncertain outcome | Check `await api.request.status(exc.response.id)` (`request.status`). Observe again if still uncertain to avoid repeating the action |
+
+## Example: custom interaction loop
+
+Follow [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) to create `runs/policy-smoke.yml`. Run these commands from the RoboEvolve root. They create a separate policy directory.
+
+One `interact()` may call several APIs. Hold for one step, inspect the receipt and terminal frame, then give up.
+
+**Decision frame, receipt and end frame for a control step**
+
+```mermaid
+sequenceDiagram
+    participant P as Policy
+    participant H as Host
+    P->>H: read(keys, capture_ref=True)
+    H-->>P: Decision frame and ref
+    P->>H: action(qpos, steps=1, …)
+    H-->>P: Receipt with end-frame observation_ref
+    P->>H: request.status(response.id)
+    H-->>P: Original request summary
+    P->>H: read(q, ref=observation_ref)
+    H-->>P: Joint positions at the end frame
+```
+
+## Create the policy
+
+```bash
+mkdir -p runs
+loop_dir=$(mktemp -d "$PWD/runs/loop-policy.XXXXXX")
+cat > "$loop_dir/agent.py" <<'PY'
+from plugin.RoboRSIBench.policy.base_policy import BasePolicy
+
+
+class Policy(BasePolicy):
+    async def interact(self):
+        api = self.api
+        import json
+        from pathlib import Path
+
+        info = json.loads(Path("prompts/task.json").read_text(encoding="utf-8"))
+        references = [Path(name).read_bytes() for name in info["image_paths"]]
+        print(info["instruction"], len(references), flush=True)
+        q = f"robot/{api.robot_name}/qpos"
+        keys = ["exam/frame", "exam/step_budget", "exam/tools", q]
+        keys += [k for k in api.policy_available_keys if k.endswith("/rgb")][:1]
+        frame, ref = (await api.read(keys, capture_ref=True)).result
+        if "action" in frame["exam/tools"] and frame["exam/step_budget"]["remaining"] > 1:
+            response = await api.action(
+                qpos=frame[q][0].tolist(), steps=1,
+                decision_basis={"ref": ref, "source": "explicit"},
+            )
+            receipt = response.result
+            status = (await api.request.status(response.id)).result
+            end = (await api.read(q, ref=receipt["observation_ref"])).result
+            print("ACTION", status["status"], receipt["executed_steps"], end.shape, flush=True)
+        if api.phase == "playground":
+            result = (await api.give_up(include_settled_attempt=True)).result
+            print("PLAYGROUND", result, flush=True)
+            await self.submit("give_up", generation=result["generation"])
+        else:
+            print("EXAM", (await api.give_up()).result, flush=True)
+PY
+echo "$loop_dir"
+```
+
+## Run and verify
+
+```bash
+roborsibench run --config runs/policy-smoke.yml --target A1 \
+  --policy "$loop_dir" --runtime-launcher "$PWD/script/launch/roboevolve-python.sh" \
+  --output "$PWD/runs/loop-a1"
+roborsibench inspect runs/loop-a1 --node exam-A1-0
+```
+
+**Playground-only run.** Copy the configuration from [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) to `runs/playground-a1.yml`. Add `playground: {only: true}` at the top level. For A1, set `--config` to the new file and specify a new `--output` directory.
 
 **Sample A1 responses**
 
@@ -525,63 +1207,78 @@ async def interact(self):
 
 Scores depend on the scene. The values illustrate the response format.
 
-### Action receipt fields
+## Reset and submit
 
-| Field | Meaning |
-| --- | --- |
-| `requested_steps`, `admitted_steps`, `executed_steps` | Requested, budget-admitted and executed control steps |
-| `budget_before`, `budget_after` | Action budget before and after execution |
-| `start_frame`, `end_frame` | First and last frame of the action interval |
-| `observation_ref` | Reference for reading the observation at action completion |
+## End an attempt or a node
 
-The `read_keys` argument selects additional observations at action completion. Simulation may advance during inference. Use current evidence for subsequent decisions.
+**How settlement advances simulation**
 
-### Tool errors
+```mermaid
+sequenceDiagram
+    participant P as Policy
+    participant H as Host
+    P->>H: done() or give_up()
+    alt Running
+        H->>H: Advance about 1 simulated second for stability
+    else Exam review after step exhaustion
+        H->>H: Use the frozen frame
+    end
+    alt Playground
+        H->>H: Record attempt and reset
+        H-->>P: Score with optional generation and seed
+        opt Submit node
+            P->>P: submit() persists experience
+            P->>H: finish(status, generation)
+            H-->>P: submitted = true
+        end
+    else Exam
+        H-->>P: submitted = true, seed ends
+    end
+```
 
-The default loop stores tool errors in `self.last_result`. In a custom loop, import `ToolError` from `plugin.RoboRSIBench.core.interface.wire` and handle errors according to `exc.reply["code"]`.
+During normal execution, `done()`, `give_up()` and playground `reset()` advance about one simulated second for stability. The host counts `max(1, round(control_hz or 30))` control frames, for example 15 at 15 Hz. These frames cost no action steps. Exam review after step exhaustion settles on the frozen frame.
 
-| Error code or condition | Handling |
-| --- | --- |
-| `PERMISSION_DENIED` | Narrow the request to the current phase, authorized keys and cameras |
-| `FRAME_EXPIRED` | Read a fresh frame and verify the target again. Discard the old reference |
-| `STEP_LIMIT` | Some frames may have executed. Check the receipt and wait for finalization without resending |
-| `SCENE_READ_ONLY` | The scene is frozen. Review the evidence and declare an outcome |
-| Action sent with uncertain outcome | Keep the original `request_id` and check `await api.request_status(req)` (`request.status`). Observe again if still uncertain to avoid repeating the action |
+In playground, `done` claims completion, `give_up` abandons the attempt and `reset` retries. All three preserve workspace and remaining budget, and reset before returning. Read fresh task data, resources and observations to retry. To submit, retain the settled `generation`. `submit()` wraps up the node by calling `finish()`, which advances no further frames.
 
-## 3. Submit, score and transfer experience
+An exam seed allows one attempt. Return after `done()` or `give_up()`. This example selects a declaration from public evidence.
 
-### Submission interface
+```python
+async def end_attempt(self, verified: bool):
+    api = self.api
+    settle = api.done if verified else api.give_up
+    if api.phase == "exam":
+        return await settle()
+    attempt = await settle(include_settled_attempt=True)
+    status = "done" if verified else "give_up"
+    return await self.submit(status, generation=attempt["generation"])
+```
 
-**End each Playground attempt with `done` or `give_up`.** Use `done` when public observations support completion and `give_up` when abandoning the attempt. Both settle the attempt and start the next one automatically.
+## Exhausted action budget
 
-Group attempts by `tool` to count completion claims and abandonments. The `success` field records whether Check passed.
+When an action consumes the remaining steps, `api.action` raises `ToolError`. Inspect `exc.reply` inside `interact()`. Some steps may have executed. Check `executed_steps`, `budget_after` and `observation_ref`. `remaining_seconds` is the review time at receipt creation. Transport and inference consume part of it.
 
-| Situation | Return value | Effect |
-| --- | --- | --- |
-| Playground, claim completion | `{"tool":"done","args":{"seed_mode":"same"}}` | Record a completion claim, return progress and retry the same seed |
-| Playground, abandon this attempt | `{"tool":"give_up","args":{"seed_mode":"same"}}` | Record abandonment, return progress and retry the same seed |
-| Playground, submit the whole task | `{"tool":"finish","args":{"status":"done"}}` | Run `finalize()` and freeze the workspace for later tasks. Set status to `give_up` if unsuccessful |
-| Exam, declare completion | `{"tool":"done","args":{"seed_mode":"same"}}` | End the seed. Autonomous success also requires the final host Check to pass |
-| Exam, abandon the attempt | `{"tool":"give_up","args":{"seed_mode":"same"}}` | End the seed without claiming success |
+During playground review, call `submit()` directly. In an exam, use the frozen frame to choose `done()` or `give_up()` within the window. This example gives up without sufficient evidence. Exam wall timeout closes the seed immediately.
 
-> Playground still supports `reset`, but it does not distinguish completion from abandonment, so avoid it for routine retries.
+```python
+from plugin.RoboRSIBench.policy.base_policy import ToolError
 
-### Attempt settlement and finalization
+async def act(self, qpos):
+    try:
+        return await self.api.action(qpos=qpos, steps=1)
+    except ToolError as exc:
+        if exc.reply["code"] != "STEP_LIMIT":
+            raise
+        if exc.reply["remaining_seconds"] <= 0:
+            return
+        if self.api.phase == "playground":
+            return await self.submit("give_up")
+        frame = (await self.api.read("exam/frame", ref=exc.reply["observation_ref"])).result
+        return await self.api.give_up(reason=f"Unverified at frame {frame}")
+```
 
-- **Settle a Playground attempt.** The next attempt retains the workspace and remaining budget. Set `seed_mode="same"` to retry the current seed or `"random"` to resample. The default result is a progress score from 0 to 100. In the Playground add `"include_settled_attempt": true` to get an object with `generation`, `seed` and `score`.
-- **Submit the Playground task.** `finish` ends the entire Playground node. Provide `status` for a real policy and optionally a `reason`. When citing an earlier attempt, use its `generation`. In a custom loop call `await self.submit({"status":"done","generation":n})` and return. `submit` runs `finalize()` once before sending `finish`. Calling the native `finish` directly skips that hook.
-- **Submit an exam attempt.** Each seed allows a single attempt. Send `done` or `give_up` and return. Exam allows no retries, `finish` or Playground settlement details.
+[Settlement parameters](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-submit/) · [Customize submit](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/api-policy/#selfsubmit)
 
-The [defaults](../config/exam_base.yml) allow 6,000 action steps per Playground task and 2,000 per exam seed. At the step limit the host sends a `finalizing` notice and `BasePolicy.run()` cancels the active `interact()`. Allow cancellation in a custom loop.
-
-| Phase | Callback | Available operations |
-| --- | --- | --- |
-| Playground | `on_finalizing(notice)` | By default calls `submit()`, which runs `finalize()` to save experience before sending `finish` |
-| Exam | `on_exam_finalizing(notice)` | Read the frozen frame with `obs, images = await self.observe(ref=notice["observation_ref"])`. Combine it with earlier evidence to choose `done` or `give_up`. Actions are disabled |
-
-Finalization lasts up to 300 seconds. Use `notice["remaining_seconds"]` for the remaining time. The default wall deadline is 18,000 seconds per exam seed including inference and tool calls. Reaching it closes the attempt immediately.
-
-### Scoring rules
+## Scoring rules
 
 The policy declaration and terminal Check determine success for each valid exam attempt. The exam receipt acknowledges the declaration without disclosing a score.
 
@@ -593,11 +1290,43 @@ The policy declaration and terminal Check determine success for each valid exam 
 
 **Playground scoring.** The session score is the highest progress score across settled attempts and the final scene. A valid session succeeds if Check passes at any of those points.
 
-**Exam scoring.** In `report.json`, `exam_scoring.success_rate` is the number of successful seeds divided by the number of scored seeds. One success across two valid seeds yields 50%. The rate is `null` when there are no valid results. `exam_scoring.pending` counts seeds awaiting a score.
+**Exam scoring.** In `report.json`, `exam_scoring.success_rate` is the number of successful seeds divided by the number of scored seeds.
 
-### Experience transfer verification
+One success across two valid seeds yields 50%. The rate is `null` when there are no valid results. `exam_scoring.pending` counts seeds awaiting a score.
 
-Run supermarket B1 with the minimal policy and single-seed configuration from section 1. The expected sequence is A1 Playground, A2 Playground and B1 Exam.
+## Verify experience transfer
+
+## Playground, Exam and experience transfer
+
+**Playground.** Attempts within a session share one action budget. Each settlement returns a progress score.
+
+The policy can revise its approach and save experience in the workspace. On `finish`, the server freezes the workspace version for downstream nodes specified by the task graph.
+
+**Exam.** Each seed permits one attempt. The policy can adapt its actions to observations throughout the attempt.
+
+All seeds of an exam node start independently from the same input version. Changes made during one attempt do not propagate to other seeds.
+
+For `--target B1` in the default supermarket configuration, the server schedules the A1 and A2 Playground sessions in sequence. Both B1 exam seeds receive the workspace version submitted at the end of A2.
+
+**Input versions for supermarket B1**
+
+```mermaid
+flowchart LR
+    A["Playground A1<br/>Retrieve drink"] -->|Version 1| B["Playground A2<br/>Sort drinks"]
+    B --> F["Freeze version 2"]
+    F --> C["B1 exam<br/>Seed 2234"]
+    F --> D["B1 exam<br/>Seed 2235"]
+```
+
+Version numbers indicate creation order. Resource availability determines whether seeds run sequentially or concurrently. Scheduling does not affect the input version.
+
+The `roborsibench plan` output identifies each node's input version in `source` and its prerequisites in `depends_on`. Targeting supermarket A1 alone schedules only its exam.
+
+The base kitchen and laboratory configurations schedule independent tasks. The `--protocol transfer` preset loads their prerequisite graphs.
+
+## Experience transfer verification
+
+Run supermarket B1 with the minimal policy and single-seed configuration from [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/). The expected sequence is A1 Playground, A2 Playground and B1 Exam.
 
 ```bash
 roborsibench run --config runs/policy-smoke.yml --target B1 \
@@ -605,17 +1334,29 @@ roborsibench run --config runs/policy-smoke.yml --target B1 \
   --output "$PWD/runs/smoke-b1"
 ```
 
-**Expected result.** The `source` fields in `runs/smoke-b1/plan.json` identify the input versions. The value of `playground-count.txt` is `1` after A1 and `2` after A2. The B1 input version should match the version submitted by A2. The following command prints the saved counters.
+**Expected result.** The `source` fields in `runs/smoke-b1/plan.json` identify the input versions. The value of `playground-count.txt` is `1` after A1 and `2` after A2.
+
+The B1 input version should match the version submitted by A2. The following command prints the saved counters.
 
 ```bash
 find runs/smoke-b1/versions -name playground-count.txt -exec grep -H . {} +
 ```
 
-## 4. Run the benchmark and diagnose problems
+## Batch evaluation
 
-### Recording environment and launch command
+**All Codex calls must go through the evaluation host.** The benchmark cannot meter tokens for calls that bypass the host. [Model calls and usage](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/models/)
 
-Formal evaluations use the published seeds, budgets and recording settings. The default supermarket configuration includes exam seeds `2234` and `2235`. Recording requires a separate LeRobot environment. Run the installation commands from the repository root, or set `EVOLVE_LEROBOT_PYTHON` to the interpreter of an existing compatible environment.
+These `--protocol` commands require a build with batch evaluation support. Check `roborsibench plan --help` first. If the option is absent, use [a single-scene configuration](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/tasks/). The base graph may differ from a protocol graph.
+
+Each scene has one YAML file. Compose it with a protocol in `config/protocol/`. For example, `--scene lab --protocol direct` uses the tasks in `lab.yml` and the schedule in `protocol/direct.yml`.
+
+Before launching, set `policy_dir` to the absolute path of your [policy directory](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/). Run the commands in the same shell from the RoboEvolve root.
+
+## Recording environment and launch command
+
+Formal evaluations use the published seeds, budgets and recording settings. The default supermarket configuration includes exam seeds `2234` and `2235`.
+
+Recording requires a separate LeRobot environment. Run the installation commands from the repository root, or set `EVOLVE_LEROBOT_PYTHON` to the interpreter of an existing compatible environment.
 
 ```bash
 python -m venv .cache/lerobot-env
@@ -629,9 +1370,22 @@ roborsibench run --config plugin/RoboRSIBench/config/supermarket.yml --target A1
   --output "$PWD/runs/recorded-a1"
 ```
 
-### Running evaluation protocols
+## Running evaluation protocols
 
-`--protocol` selects the built-in protocol and scene configurations. `all` runs Zero-shot, Direct and Transfer in sequence. Each protocol evaluates the supermarket, kitchen and laboratory in that order. Each of the nine campaigns has its own policy snapshot, workspace and report. Keep the source and configuration unchanged throughout the batch. If the policy uses external models, [start the services manually](#appendix-external-model-service-setup) before evaluation.
+`--protocol` selects the built-in protocol and scene configurations. `all` runs Zero-shot, Direct and Transfer in sequence. Each protocol evaluates the supermarket, kitchen and laboratory in that order.
+
+**Where are results stored when running all protocols?**
+
+```mermaid
+flowchart TD
+    A["roborsibench run<br/>--protocol all"] --> S["Run protocols in order<br/>Zero-shot → Direct → Transfer"]
+    S --> B["For each protocol, run the scenes in order<br/>supermarket → kitchen → lab"]
+    B --> D["One directory per group<br/>e.g. direct/kitchen"]
+    D --> P["plan.json<br/>Tasks and input versions"]
+    D --> R["report.json<br/>Seed results and scores"]
+```
+
+Each of the nine campaigns has its own policy snapshot, workspace and report. Keep the source and configuration unchanged throughout the batch. If the policy uses external models, [start the services manually](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/service-setup/) before evaluation.
 
 **Plan preview.** This command resolves configuration and builds task graphs without starting simulation or invoking models.
 
@@ -639,7 +1393,9 @@ roborsibench run --config plugin/RoboRSIBench/config/supermarket.yml --target A1
 roborsibench plan --protocol all --include-task-graph
 ```
 
-**Run all protocols.** Execute from the RoboEvolve root with `policy_dir` set to the policy directory from section 1. Configure the recording environment and verify assets and runtime dependencies for all three scenes first. The run uses the default seeds and budgets. Policies that use paid models may incur charges.
+**Run all protocols.** Execute from the RoboEvolve root with `policy_dir` set to the policy directory from [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/).
+
+Configure the recording environment and verify assets and runtime dependencies for all three scenes first. The run uses the default seeds and budgets. Policies that use paid models may incur charges.
 
 ```bash
 roborsibench run --protocol all --policy "$policy_dir" \
@@ -654,11 +1410,44 @@ roborsibench run --protocol all --policy "$policy_dir" \
 | Specific exam target | Add `--target B1` with `--scene`. Transfer requires a target with prerequisites. The scheduler expands its dependencies |
 | Scene preflight only | Replace `run` with `preflight`, omit `--policy "$policy_dir"` and select a separate output directory |
 
-Use a fresh output directory for each invocation. Use `--protocol` separately from `--config` and `--from-preflight`. Omitting `--protocol` preserves the single-scene configuration's scheduling rules. `practice_only` schedules Playground nodes only and cannot run the exam phase of Direct.
+Use a fresh output directory for each invocation. Use `--protocol` separately from `--config` and `--from-preflight`. Omitting `--protocol` preserves the single-scene configuration's scheduling rules. `playground.only` schedules Playground nodes only and cannot run the exam phase of Direct.
 
-**Results and recovery.** Each campaign writes to `<output>/<protocol>/<scene>/`. The `plan.json` file records nodes and input versions. The `exam_scoring` field in `report.json` contains exam outcomes. Pass a specific campaign directory, such as `runs/all-protocols/direct/kitchen`, to `inspect` or `resume`. Resuming an interrupted campaign restores that campaign only. Start any remaining campaigns individually with `--protocol` and `--scene`.
+**Results and recovery.** Each campaign writes to `<output>/<protocol>/<scene>/`. The `plan.json` file records nodes and input versions. The `exam_scoring` field in `report.json` contains exam outcomes.
 
-### Troubleshooting
+Pass a specific campaign directory, such as `runs/all-protocols/direct/kitchen`, to `inspect` or `resume`. Resuming an interrupted campaign restores that campaign only. Start any remaining campaigns individually with `--protocol` and `--scene`.
+
+[Troubleshoot and resume](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/troubleshooting/)
+
+## Playground-only Direct
+
+Save this as `runs/kitchen-direct.yml` in the RoboEvolve root. Direct normally evaluates each task after Playground. With `playground.only`, every selected task starts independently from `baseline` and creates only a Playground node. These runs produce no Exam result.
+
+```yaml
+defaults:
+  - ../plugin/RoboRSIBench/config/kitchen.yml
+  - ../plugin/RoboRSIBench/config/protocol/direct.yml
+  - _self_
+playground:
+  only: true
+  steps_limit: 6000
+```
+
+```bash
+roborsibench plan --config runs/kitchen-direct.yml --target B1
+```
+
+## Troubleshooting
+
+## Inspect a single-task report
+
+```bash
+roborsibench inspect runs/smoke-a1
+roborsibench inspect runs/smoke-a1 --node exam-A1-0
+```
+
+The paths follow [the A1 tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) Other runs list their node names in `plan.json`.
+
+## Troubleshooting
 
 | Symptom | Diagnostic steps |
 | --- | --- |
@@ -672,7 +1461,19 @@ The following command lists events for the specified node.
 roborsibench inspect runs/smoke-a1 --node exam-A1-0 --events
 ```
 
-### Resuming an interrupted run
+## Resuming an interrupted run
+
+**Resume the original run or start a new one?**
+
+```mermaid
+flowchart TD
+    A["Inspect report.json and node logs"] --> B{"Interrupted run?"}
+    B -->|Yes| C{"Reuse original snapshot?"}
+    B -->|No| D["Check validity and failure reason"]
+    C -->|Yes| R["Original output directory<br/>roborsibench resume"]
+    C -->|No| N["New policy and output directory<br/>roborsibench run"]
+    D -->|Rerun needed| N
+```
 
 Use `resume` with the original output directory only after an interruption. The server reuses the original policy snapshot.
 
@@ -681,13 +1482,11 @@ roborsibench resume --output "$PWD/runs/smoke-a1" \
   --runtime-launcher "$PWD/script/launch/roboevolve-python.sh"
 ```
 
-[Base policy](../policy/base_policy/__init__.py) · [Client interface](../core/interface/wire.py) · [Bundled policy](../policy/base_policy/agent.py)
+## Example: connect SAM
 
-## Appendix External model service setup
+## Prerequisites and process ownership
 
-### Prerequisites and process ownership
-
-Complete section 1 and create `runs/policy-smoke.yml`. Use the **RoboEvolve repository root** as the working directory in both terminals.
+Complete [the single-task tutorial](https://scalelab-evolve.github.io/docs/en/docs/roborsibench/quickstart/) and create `runs/policy-smoke.yml`. Use the **RoboEvolve repository root** as the working directory in both terminals.
 
 | Terminal | Environment | Operations |
 | --- | --- | --- |
@@ -696,11 +1495,15 @@ Complete section 1 and create `runs/policy-smoke.yml`. Use the **RoboEvolve repo
 
 Pass only `runs/sam-policy/` to `--policy`. Keep the service script and weights outside the policy directory. The Exam Server does not manage the external process.
 
-**Test scope.** The example uses `SamModel` and `SamProcessor` from Transformers to segment the first A1 RGB image with a center point prompt. The service returns the mask shape. The policy logs the result and submits `give_up`. The example defines its own `/health` and `/segment` HTTP endpoints. Existing SAM3 services require their respective request formats, prompts and mask decoders.
+**Test scope.** The example uses `SamModel` and `SamProcessor` from Transformers to segment the first A1 RGB image with a center point prompt. The service returns the mask shape.
 
-### A.1 Shared port configuration
+The policy logs the result and submits `give_up`. The example defines its own `/health` and `/segment` HTTP endpoints. Existing SAM3 services require their respective request formats, prompts and mask decoders.
 
-The service script, health check and policy share the port configuration in `runs/sam-policy/ports.json`. Set `sam` to an available local port. Assign a distinct key and port to each service, for example `{"sam": 18714, "detector": 18715}`. Keep credentials out of this file. The commands below write the example configuration.
+## Shared port configuration
+
+The service script, health check and policy share the port configuration in `runs/sam-policy/ports.json`. Set `sam` to an available local port.
+
+Assign a distinct key and port to each service, for example `{"sam": 18714, "detector": 18715}`. Keep credentials out of this file. The commands below write the example configuration.
 
 ```bash
 mkdir -p runs/sam-policy
@@ -721,12 +1524,9 @@ YAML
 | Health check | Reads `sam` from the same source file and checks the port before evaluation |
 | Policy | Read the source snapshot with `Path(__file__).with_name("ports.json")`. The relative path `Path("ports.json")` resolves in the workspace |
 
-### A.2 Service script and policy entry point
+## Service script and policy entry point
 
 This single-user example listens on `127.0.0.1` and handles requests sequentially. Shared or remote deployments need separate authentication, access controls and resource limits.
-
-<details>
-<summary>Commands to create the service and policy entry point</summary>
 
 **Service script.** `runs/sam-service.py` supports CPU and GPU inference. The service responds to health checks after loading the weights.
 
@@ -750,7 +1550,6 @@ args = parser.parse_args()
 port = json.loads(args.ports.read_text())["sam"]
 if type(port) is not int or not 1024 <= port <= 65535:
     raise ValueError("Invalid SAM port")
-
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, result):
@@ -783,7 +1582,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"device": str(masks.device), "image": image.size,
                         "shape": list(masks.shape)})
 
-
 with HTTPServer(("127.0.0.1", port), Handler) as server:
     processor = SamProcessor.from_pretrained(args.weights, local_files_only=True)
     model = SamModel.from_pretrained(args.weights, local_files_only=True).eval().to(args.device)
@@ -803,11 +1601,9 @@ import asyncio
 import http.client
 import json
 from pathlib import Path
-from uuid import uuid4
 from plugin.RoboRSIBench.policy.base_policy import BasePolicy
 
 PORT = json.loads(Path(__file__).with_name("ports.json").read_text())["sam"]
-
 
 def segment(png):
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
@@ -820,30 +1616,26 @@ def segment(png):
     finally:
         conn.close()
 
-
 class Policy(BasePolicy):
     async def interact(self):
-        obs, images = await self.observe()
-        png = next(data for meta, data in zip(obs["attachments"], images, strict=True)
-                   if meta["field"] == "rgb" and meta["format"] == "png")
-        async with self.interface.model_attempt(
-            request_id=uuid4().hex, role="vision", model="local-sam"
-        ):
+        api = self.api
+        key = next(k for k in api.policy_available_keys if k.startswith("sensor/") and k.endswith("/rgb"))
+        response = await api.read(key, encoded=True)
+        packet, images = response.result, response.attachments
+        png = images[packet["items"][key]["index"]]
+        request = api.model.request(role="vision", model="local-sam")
+        async with request.attempt():
             result = await asyncio.to_thread(segment, png)
         print("SAM OK", PORT, result, flush=True)
-        if obs["phase"] == "practice":
-            await self.submit({"status": "give_up"})
+        if api.phase == "playground":
+            attempt = (await api.give_up(include_settled_attempt=True)).result
+            await self.submit("give_up", generation=attempt["generation"])
         else:
-            await self.interface.call("give_up", {"seed_mode": "same"})
-
-    async def on_exam_finalizing(self, notice):
-        await self.interface.call("give_up", {"seed_mode": "same"})
+            await self.api.give_up()
 PY
 ```
 
-</details>
-
-### A.3 Service startup in terminal A
+## Service startup in terminal A
 
 Set `SAM_PYTHON` to an independent Python interpreter with PyTorch, Transformers and Pillow installed. Set `SAM_WEIGHTS` to the local directory containing the SAM weights and processor configuration. Replace the example paths below.
 
@@ -861,7 +1653,7 @@ CUDA_VISIBLE_DEVICES=0 "$SAM_PYTHON" runs/sam-service.py \
 
 **Readiness signal.** Keep the service in the foreground after terminal A prints `SAM ready`. If startup reports `Address already in use`, select another port in `ports.json` and restart the service.
 
-### A.4 Health check and evaluation in terminal B
+## Health check and evaluation in terminal B
 
 Activate the evaluation environment and run the health check. The expected output includes `SAM ready`, the configured port and the inference device. For connection refusals or timeouts, inspect the service log in terminal A and verify the port configuration.
 
@@ -900,7 +1692,7 @@ grep "SAM OK" runs/sam-a1/exam-A1-0/agent-0.log
 | `report.json` | The result row includes `local-sam` in `policy_model_attempts` and `give_up` in `reason` |
 | Health check after evaluation exits | `SAM ready` confirms that the external service runs independently of the evaluation process |
 
-### A.5 Shutdown and port changes
+## Shutdown and port changes
 
 - **Shutdown.** Press `Ctrl+C` in terminal A after all evaluations using the service have finished.
 - **Port change.** Update `ports.json` in the policy directory, restart the service, repeat the health check and start a new run with a fresh `--output` path.

@@ -4,9 +4,9 @@
     "scene": "lab",
     "instruction": "Move the blue block into the marked square. Leave the red block in place."
   },
-  "config": {"finalize_seconds": 120, "practice_seeds": [100], "wall_seconds": 900},
+  "config": {"finalize_seconds": 120, "playground_seeds": [100], "wall_seconds": 900},
   "observation": {
-    "phase": "practice",
+    "phase": "playground",
     "step_budget": {"limit": 1200, "used": 0, "remaining": 1200},
     "robot_name": "demo_main",
     "embodiment": "autobio-ur5e-2f85",

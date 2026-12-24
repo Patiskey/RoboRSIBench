@@ -1,4 +1,4 @@
-"""Attempt history and campaign scoring across practice and exam nodes."""
+"""Attempt history and campaign scoring across playground and exam nodes."""
 
 import fcntl
 import json
@@ -73,8 +73,8 @@ def join_parallel(source, destination, versions, node, revision):
                 revision, node["task"], node["phase"]
             ):
                 raise ValueError(f"Parallel checkpoint parent or task changed: {source}")
-        continuation = source / "practice-continuation.json"
-        has_continuation = node["phase"] == "practice" and continuation.is_file()
+        continuation = source / "playground-continuation.json"
+        has_continuation = node["phase"] == "playground" and continuation.is_file()
         if has_continuation and read(continuation)["input_version"] != revision:
             raise ValueError(f"Parallel continuation parent changed: {source}")
         if samples or has_continuation:
@@ -248,7 +248,7 @@ def score_with_points(rows):
     return {**score(rows), "mean_score": sum(points) / len(points) if points else None}
 
 
-def practice_rows(rows):
+def playground_rows(rows):
     """One counted result per training session, across its settled attempts and last scene."""
     outcomes = []
     for row in rows:
@@ -267,23 +267,23 @@ def practice_rows(rows):
 
 def campaign_scoring(nodes):
     exam_by_task = {}
-    practice_by_task = {}
+    playground_by_task = {}
     for node in nodes.values():
-        if node.get("practice_checkpoint"):
+        if node.get("playground_checkpoint"):
             continue
         task = node["task"]
         if node["phase"] == "exam":
             exam_by_task.setdefault(task, []).extend(node["rows"])
         else:
-            practice_by_task.setdefault(task, []).extend(practice_rows(node["rows"]))
+            playground_by_task.setdefault(task, []).extend(playground_rows(node["rows"]))
 
     # Exam tasks contribute only their blind seeds to the overall rate. Their
-    # later training cycles are still included in the practice report.
-    by_task = {**practice_by_task, **exam_by_task}
+    # later training cycles are still included in the playground report.
+    by_task = {**playground_by_task, **exam_by_task}
     return {
         "scoring": score([row for rows in by_task.values() for row in rows]),
         "exam_scoring": score([row for rows in exam_by_task.values() for row in rows]),
-        "practice_scoring": score_with_points([row for rows in practice_by_task.values() for row in rows]),
+        "playground_scoring": score_with_points([row for rows in playground_by_task.values() for row in rows]),
         "scoring_by_task": {task: score_with_points(rows) for task, rows in sorted(by_task.items())},
     }
 
@@ -334,7 +334,7 @@ def publish(directory, key, result, seeds):
         }
         result["status"] = "pending_retest" if summary["pending"] else "completed"
     elif result["rows"]:
-        result = {**result, "scoring": score_with_points(practice_rows(result["rows"]))}
+        result = {**result, "scoring": score_with_points(playground_rows(result["rows"]))}
     raw = [
         read(folder / "attempt-result.json")
         for folder in attempts(root)

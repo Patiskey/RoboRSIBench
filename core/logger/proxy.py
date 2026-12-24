@@ -290,6 +290,29 @@ class MeteredModelProxy:
             deadline = time.monotonic() + self.drain_timeout_s
             while self._active.get(scope.scope_id) and time.monotonic() < deadline:
                 self._condition.wait(max(0, deadline - time.monotonic()))
+            check_late = bool(self._active.get(scope.scope_id))
+        # A coding client can finish via a later request while the meter is
+        # still reading an abandoned stream. Allow one bounded extra drain
+        # only when that overlap has affirmative evidence. Never synthesize a
+        # terminal event, close another scope's socket or retry a request.
+        extra = 0.0
+        if check_late and outcome == "completed" and record["labels"].get("handle"):
+            rows = read_records(self.log_dir, scope.scope_id)
+            if any(
+                old.get("status") == "pending" and old.get("requested_stream")
+                and new.get("response_status") == "completed" and new.get("usage_complete")
+                and new.get("episode") == old.get("episode")
+                and new.get("requested_model") == old.get("requested_model")
+                and new["started_at"] > old["started_at"]
+                for old in rows for new in rows
+            ):
+                extra = min(self.drain_timeout_s, 30.0)
+        with self._condition:
+            if extra and self._active.get(scope.scope_id):
+                record["late_stream_grace_s"] = extra
+                deadline = time.monotonic() + extra
+                while self._active.get(scope.scope_id) and time.monotonic() < deadline:
+                    self._condition.wait(max(0, deadline - time.monotonic()))
             drained = not self._active.get(scope.scope_id)
             record.update(
                 status="closed" if drained else "closed_with_inflight",

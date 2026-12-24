@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..core.interface.process import watch_host
 from .base_policy import InfrastructureError, run_policy
+from .entrypoint import policy_entrypoint
 from .sandbox import restrict_process
 
 
@@ -69,7 +70,7 @@ def main():
     policy_config = None
     if policy_config_path:
         policy_config = json.loads(Path(policy_config_path).read_text(encoding="utf-8"))
-    source = Path(os.environ["ROBORSIBENCH_CODE_DIR"]) / "agent.py"
+    source = policy_entrypoint(Path(os.environ["ROBORSIBENCH_CODE_DIR"]))
     # Workspace Python files must not shadow the trusted policy or its helpers.
     sys.path.insert(0, str(source.parent))
     try:

@@ -1,11 +1,13 @@
 """Stage and switch the two platform-owned directories together on each attempt."""
 
-import io
+import json
 import re
 import shutil
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
+
+from ...policy.inputs import png_bytes
 
 
 INPUT_DIRS = frozenset({"prompts", "resources"})
@@ -89,15 +91,7 @@ def reference_images(task, declaration):
             name = (prefix / relative / path.relative_to(source)).as_posix()
             if name in frames:
                 continue
-            if suffix == ".png":
-                frames[name] = path.read_bytes()
-            else:
-                from PIL import Image
-
-                normalized = io.BytesIO()
-                with Image.open(path) as image:
-                    image.convert("RGB").save(normalized, format="PNG")
-                frames[name] = normalized.getvalue()
+            frames[name] = png_bytes(path)
     return tuple(sorted(frames.items()))
 
 
@@ -122,7 +116,7 @@ def initialize_inputs(tree):
         (tree / "workspace" / name).symlink_to(Path("../inputs/current") / name, target_is_directory=True)
 
 
-def publish_inputs(tree, documents, declaration):
+def publish_inputs(tree, documents, declaration, info=None):
     """Publish one complete generation. Only the host can modify the inputs parent."""
     inputs = tree / "inputs"
     live = inputs / "current"
@@ -151,6 +145,9 @@ def publish_inputs(tree, documents, declaration):
         images = ()
         if declaration and documents is not None:
             images = reference_images(None, {**declaration, "root": resources})
+        if info is not None:
+            metadata = {**info, "image_paths": [name for name, _ in images]}
+            (prompts / "task.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         for path in stage.rglob("*"):
             if path.is_file():
                 path.chmod(0o444)

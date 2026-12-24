@@ -157,7 +157,7 @@ class RuntimeSession:
 
     async def reset(self, env, seed):
         if env != 0 or not self.loaded or len(self.seeds) != 1:
-            raise ValueError("Only single-lane practice may reset")
+            raise ValueError("Only single-lane playground may reset")
         if self.seeds == (seed,):
             row = await self.rpc("reset")
             self.generation += 1
@@ -210,11 +210,8 @@ class RuntimeSession:
                     blobs.append(blob)
             return reply, blobs
 
-    async def plan_ee(self, env, targets):
-        return await self.invoke(env, "exam.plan_ee", targets=targets)
-
-    async def kinematics(self, arm):
-        return await self.invoke(0, "exam.kinematics", arm=arm)
+    async def plan_ee(self, env, targets, *, seed_joints=None):
+        return await self.invoke(env, "exam.plan_ee", targets=targets, seed_joints=seed_joints)
 
     async def invoke(self, env, tool, **arguments):
         """Host-only access to native plugins through this env's Session selection."""

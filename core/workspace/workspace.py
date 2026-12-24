@@ -186,9 +186,9 @@ class Workspace:
         with self._lock():
             publish_inputs(self._active_tree(), None, declaration)
 
-    def publish_task_inputs(self, documents, resources):
+    def publish_task_inputs(self, documents, resources, info=None):
         with self._lock():
-            return publish_inputs(self._active_tree(), documents, resources)
+            return publish_inputs(self._active_tree(), documents, resources, info)
 
     def commit(
         self,

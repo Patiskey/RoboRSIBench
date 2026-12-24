@@ -1,0 +1,3 @@
+[submodule "policy/aspire/upstream"]
+	path = policy/aspire/upstream
+	url = https://github.com/NVlabs/ASPIRE.git

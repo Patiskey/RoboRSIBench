@@ -15,10 +15,12 @@ Follow the [RoboEvolve setup guide](https://github.com/Scalelab-Evolve/RoboEvolv
 Run all commands below from the **RoboEvolve root**, in one Bash session. The submodule pins the matching benchmark version. If you started with a standalone copy of this repository, use the checkout under RoboEvolve for this tutorial.
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init -- plugin/RoboRSIBench
 python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
+
+For [ASPIRE](docs/policy.md#connect-aspire), initialize the pinned NVlabs submodule and start the two providers manually.
 
 ## 2. Pick a task and preview the plan
 
@@ -42,7 +44,7 @@ bench=plugin/RoboRSIBench
 roborsibench plan --config "$bench/config/supermarket.yml" --target C2 --include-task-graph
 ```
 
-Read `task_graph` for task IDs and parent relationships. The `nodes` section shows the actual schedule. Supermarket C2 has prerequisite Playground sessions. The kitchen and laboratory configurations schedule each selected task independently. Repeat `--target` to select multiple tasks. These are the base scene configurations. The `--protocol transfer` preset applies prerequisite graphs to all three scenes.
+Each scene defines its own graph. Transfer follows its prerequisites. Direct and Zero-shot schedule each task independently. Repeat `--target` to select several tasks and inspect `nodes` for the actual order.
 
 To see the instructions a policy receives, render a sample prompt locally.
 
@@ -70,7 +72,7 @@ Look for `"loaded": true` on every node. For a failed node, open `$trial/check/<
 
 **Route every Codex request through the evaluation host.** Use `model.call` for inference or `model.open` and `model.coding` for coding sessions. Launching Codex independently or contacting its upstream API directly bypasses the benchmark’s token meter.
 
-The default configuration records LeRobot data. Preflight skips recording, so [prepare the separate recorder environment](docs/policy.md#4-run-the-benchmark-and-diagnose-problems) before the first evaluation.
+The default configuration records LeRobot data. Preflight skips recording, so [prepare the separate recorder environment](docs/policy.md#recording-environment-and-launch-command) before the first evaluation.
 
 **Model usage may incur charges.** The bundled policy uses an authenticated Codex CLI on the host. Check your model access and budget first. The default policy sandbox requires Linux Landlock. Keep credentials outside your policy directory.
 
@@ -102,3 +104,5 @@ roborsibench resume --output "$trial/evaluation" --runtime-launcher "$launcher"
 ```
 
 [Apache 2.0 license](LICENSE) · [Navigation attribution](core/navigation/LICENSE-RobotAgentBench.txt)
+
+[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [NOTICE](NOTICE) · [LICENSE](LICENSE-ASPIRE.txt)

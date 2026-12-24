@@ -5,10 +5,10 @@
     "instruction": "Move the blue carton from the shelf to the checkout counter. Leave it upright.",
     "resources": ["resources/carton.png"]
   },
-  "config": {"finalize_seconds": 300, "practice_seeds": [100, 101]},
+  "config": {"finalize_seconds": 300, "playground_seeds": [100, 101]},
   "observation": {
     "embodiment": "aloha-agilex-mobile",
-    "phase": "practice",
+    "phase": "playground",
     "step_budget": {"limit": 6000, "used": 50, "remaining": 5950},
     "robot_name": "demo_mobile",
     "joint_names": ["left_1", "left_2", "left_3", "right_1", "right_2", "right_3"],

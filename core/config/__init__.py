@@ -5,46 +5,35 @@ import re
 from graphlib import TopologicalSorter
 from pathlib import Path
 
+from ...policy.entrypoint import policy_entrypoint
 from ..interface.observation import observation_limit
-from ..prompts import compose_prompts
+from ..prompts.compose import load_prompt_template
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 DEFAULT = CONFIG_DIR / "supermarket.yml"
-DEFAULT_PRACTICE_CODING_TIMEOUT_S = 18000
-NAVIGATION_TOOLS = {"navigation.map", "navigation.velocity"}
-TOOLS = NAVIGATION_TOOLS | {"action", "done", "give_up", "reset", "finish"}
-EXAM_SECTION_TOP_KEYS = (
-    "practice_steps",
-    "practice_coding_timeout_s",
-    "practice_only",
-    "exam_steps",
-    "finalize_seconds",
-    "exam_final_review",
-    "separate_exam_seeds",
-    "experience_only",
-    "workspace_experience",
-    "compose_experience",
-    "practice_sequences",
-    "practice_roots_first",
-    "root_practice_checkpoints",
-    "planner_preflight",
-    "fail_fast",
-    "practice_order",
-    "practice_before_exams",
-    "wall_seconds",
-    "exam_wall_seconds",
-    "tick_hz",
-    "full_trace",
-    "recording",
-    "gpus",
-    "runtimes_per_gpu",
-    "gpu_runtime_slots",
-    "gpu_reserve_mib",
-    "practice_seeds",
-    "exam_seeds",
-    "tools",
-    "model_env",
-)
+SCENES = ("supermarket", "kitchen", "lab")
+PROTOCOLS = ("zero-shot", "direct", "transfer")
+DEFAULT_PLAYGROUND_CODING_TIMEOUT_S = 18000
+TOOLS = {"navigation.map", "action", "done", "give_up", "reset", "finish"}
+PHASE_KEYS = {
+    "playground": {
+        "steps_limit": "playground_steps",
+        "coding_timeout_s": "playground_coding_timeout_s",
+        "seeds": "playground_seeds",
+        "only": "playground_only",
+        "sequences": "playground_sequences",
+        "roots_first": "playground_roots_first",
+        "root_checkpoints": "root_playground_checkpoints",
+        "order": "playground_order",
+        "before_exams": "playground_before_exams",
+    },
+    "exam": {
+        "steps_limit": "exam_steps",
+        "wall_seconds": "exam_wall_seconds",
+        "seeds": "exam_seeds",
+        "separate_seeds": "separate_exam_seeds",
+    },
+}
 POLICY_SECTION_KEYS = frozenset(
     {"path", "observation", "rollout_observation", "params", "cuda", "read_paths", "read_path_envs"}
 )
@@ -116,37 +105,25 @@ def _resolve_yaml_paths(config, origins):
         directory = Path(origins["policy"]["path"])
         policy["path"] = str((directory / Path(policy["path"]).expanduser()).resolve())
 
-    def resolve_files(section, source, keys):
-        if not isinstance(section, dict):
-            return
-        for key in keys:
-            names = section.get(key)
-            if isinstance(names, list):
-                directory = Path(source[key])
-                section[key] = [
-                    str((directory / name).resolve()) if isinstance(name, str) and name.strip() else name
-                    for name in names
-                ]
-
-    resolve_files(config.get("prompts"), origins.get("prompts"), ("scene_files", "practice_files", "exam_files"))
-    for task, spec in config.get("tasks", {}).items():
-        resolve_files(spec, origins["tasks"][task], ("scene_files",))
-
 
 def _normalize_sections(config: dict, directory: Path) -> None:
     if "allowed_observation" in config:
         raise ValueError("Move sensor permissions to policy.observation.sensors")
-    if "exam" in config:
-        exam = config["exam"]
-        if not isinstance(exam, dict):
-            raise ValueError("exam section must be a mapping")
-        extra = set(exam) - set(EXAM_SECTION_TOP_KEYS)
+    # Merge YAML first, then lower the two public sections to runtime keys.
+    for phase, keys in PHASE_KEYS.items():
+        section = config.pop(phase, None)
+        if not isinstance(section, dict):
+            raise ValueError(f"{phase} section must be a mapping")
+        extra = set(section) - keys.keys()
         if extra:
-            raise ValueError(f"Unknown exam configuration keys: {sorted(extra)}")
-        for key in EXAM_SECTION_TOP_KEYS:
-            if key in exam and key not in config:
-                config[key] = exam[key]
-        config.pop("exam")
+            raise ValueError(f"Unknown {phase} configuration keys: {sorted(extra)}")
+        for key, target in keys.items():
+            if target in config:
+                raise ValueError(f"Set {phase}.{key} in the {phase} section")
+            if key in section:
+                config[target] = section[key]
+            elif key in ("steps_limit", "seeds"):
+                raise ValueError(f"Missing {phase}.{key}")
 
     if "policy" in config and config["policy"] is not None:
         policy = config["policy"]
@@ -171,8 +148,7 @@ def _normalize_sections(config: dict, directory: Path) -> None:
                 if Path(raw_path).is_absolute()
                 else (directory / raw_path).resolve()
             )
-            if not (resolved / "agent.py").is_file():
-                raise ValueError(f"Policy entry point not found: {resolved / 'agent.py'}")
+            policy_entrypoint(resolved)
             normalized["path"] = str(resolved)
         if "rollout_observation" in policy and policy["rollout_observation"] is not None:
             rollout = policy["rollout_observation"]
@@ -216,29 +192,40 @@ def _normalize_sections(config: dict, directory: Path) -> None:
         config["policy"] = normalized
 
 
-def load(path=DEFAULT):
+def load(path=DEFAULT, *, protocol=None):
     path = Path(path).resolve()
     config = _read_raw_config(path)
+    if protocol is not None:
+        if protocol not in PROTOCOLS:
+            raise ValueError(f"Unknown protocol: {protocol}")
+        from omegaconf import OmegaConf
+
+        overlay = _read_raw_config(CONFIG_DIR / "protocol" / f"{protocol}.yml")
+        config = OmegaConf.to_container(OmegaConf.merge(config, overlay), resolve=False)
+    mode = config.get("protocol")
+    if mode is not None and mode not in PROTOCOLS:
+        raise ValueError(f"Unknown protocol: {mode}")
+    if mode in ("zero-shot", "direct"):
+        for task in config["tasks"].values():
+            task["parents"] = []
     _normalize_sections(config, path.parent)
-    for name in ("practice_steps", "exam_steps", "finalize_seconds"):
+    for name in ("playground_steps", "exam_steps", "finalize_seconds"):
         if type(config[name]) is not int or config[name] < 1:
             raise ValueError(f"{name} must be a positive integer")
-    practice_timeout = config.get("practice_coding_timeout_s", DEFAULT_PRACTICE_CODING_TIMEOUT_S)
-    if type(practice_timeout) is not int or not 0 < practice_timeout <= 28800:
-        raise ValueError("practice_coding_timeout_s must be an integer in (0, 28800]")
-    for name in ("exam_final_review", "separate_exam_seeds", "experience_only",
-                 "workspace_experience", "compose_experience", "practice_roots_first", "planner_preflight",
+    playground_timeout = config.get("playground_coding_timeout_s", DEFAULT_PLAYGROUND_CODING_TIMEOUT_S)
+    if type(playground_timeout) is not int or not 0 < playground_timeout <= 28800:
+        raise ValueError("playground_coding_timeout_s must be an integer in (0, 28800]")
+    for name in ("separate_exam_seeds", "experience_only",
+                 "workspace_experience", "compose_experience", "playground_roots_first", "planner_preflight",
                  "fail_fast"):
         if type(config.get(name, False)) is not bool:
             raise ValueError(f"{name} must be a boolean")
-    # Older runs may carry this flag. Formal review now applies to every policy.
-    config.pop("exam_final_review", None)
     if config.get("compose_experience") and not config.get("experience_only"):
         raise ValueError("compose_experience requires experience_only")
     if config.get("workspace_experience") and (
         not config.get("experience_only") or config.get("compose_experience")
     ):
-        raise ValueError("workspace_experience requires experience_only and a single practice lineage")
+        raise ValueError("workspace_experience requires experience_only and a single playground lineage")
     for name in ("wall_seconds", "exam_wall_seconds"):
         seconds = config.get(name)
         if seconds is None or (type(seconds) is int and seconds == 0):
@@ -254,8 +241,8 @@ def load(path=DEFAULT):
         raise ValueError("tick_hz must be null or a finite positive rate")
     if type(config.get("full_trace", False)) is not bool:
         raise ValueError("full_trace must be a boolean")
-    if type(config.get("practice_only", False)) is not bool:
-        raise ValueError("practice_only must be a boolean")
+    if type(config.get("playground_only", False)) is not bool:
+        raise ValueError("playground_only must be a boolean")
     recording = config.get("recording", {})
     if not isinstance(recording, dict) or set(recording) - {"enabled", "every_n_steps", "python", "live_preview"}:
         raise ValueError("recording accepts enabled, every_n_steps, python and live_preview")
@@ -277,16 +264,16 @@ def load(path=DEFAULT):
         raise ValueError(
             "model_env expects a list of ROBORSIBENCH_MODEL_* environment names"
         )
-    for key in ("practice_seeds", "exam_seeds"):
+    for key in ("playground_seeds", "exam_seeds"):
         seeds = config[key]
         if (
-            not seeds
-            or len(set(seeds)) != len(seeds)
+            not isinstance(seeds, list) or not seeds
             or any(type(s) is not int or s < 0 for s in seeds)
+            or len(set(seeds)) != len(seeds)
         ):
             raise ValueError(f"Invalid {key}")
-    if set(config["practice_seeds"]) & set(config["exam_seeds"]):
-        raise ValueError("Practice and exam seed pools overlap")
+    if set(config["playground_seeds"]) & set(config["exam_seeds"]):
+        raise ValueError("Playground and exam seed pools overlap")
     gpus = [str(gpu) for gpu in config["gpus"]]
     if (
         not gpus
@@ -321,29 +308,29 @@ def load(path=DEFAULT):
         ):
             raise ValueError(f"Expected a list of distinct parents for {task}")
     graph = {k: v["parents"] for k, v in config["tasks"].items()}
-    imported = config.get("root_practice_checkpoints", {})
+    imported = config.get("root_playground_checkpoints", {})
     if not isinstance(imported, dict) or any(
         task not in graph or graph[task] or not isinstance(source, str) or not Path(source).is_absolute()
         for task, source in imported.items()
     ):
-        raise ValueError("root_practice_checkpoints must map root tasks to absolute practice node paths")
+        raise ValueError("root_playground_checkpoints must map root tasks to absolute playground node paths")
     if imported and config.get("compose_experience"):
-        raise ValueError("root_practice_checkpoints requires a linear practice lineage")
+        raise ValueError("root_playground_checkpoints requires a linear playground lineage")
     if not graph or any(set(parents) - graph.keys() for parents in graph.values()):
         raise ValueError("Empty graph or unknown prerequisite")
     tuple(TopologicalSorter(graph).static_order())
-    if (sequences := config.get("practice_sequences")) is not None:
+    if (sequences := config.get("playground_sequences")) is not None:
         if (
-            not config.get("practice_only") or config.get("compose_experience")
+            not config.get("playground_only") or config.get("compose_experience")
             or not isinstance(sequences, list) or not sequences
             or any(not isinstance(sequence, list) or not sequence for sequence in sequences)
         ):
-            raise ValueError("practice_sequences requires serial inheritance in practice_only mode")
+            raise ValueError("playground_sequences requires serial inheritance in playground_only mode")
         tasks = [task for sequence in sequences for task in sequence]
         if (any(not isinstance(task, str) or task not in graph or graph[task] for task in tasks)
                 or len(set(tasks)) != len(tasks)):
-            raise ValueError("practice_sequences must contain distinct root tasks")
-    for name in ("practice_order", "practice_before_exams"):
+            raise ValueError("playground_sequences must contain distinct root tasks")
+    for name in ("playground_order", "playground_before_exams"):
         if name not in config:
             continue
         roots = config[name]
@@ -355,29 +342,10 @@ def load(path=DEFAULT):
             or len(set(roots)) != len(roots)
         ):
             raise ValueError(f"{name} requires compose_experience and a list of distinct root tasks")
-    documents = {}
-    entries = [
-        (config["prompts"], key)
-        for key in ("scene_files", "practice_files", "exam_files")
-    ]
-    entries.extend((spec, "scene_files") for spec in config["tasks"].values())
-    for spec, key in entries:
-        names = spec.get(key, [])
-        if not isinstance(names, list) or any(
-            not isinstance(n, str) or not n.strip() for n in names
-        ):
-            raise ValueError(f"{key} expects a list of prompt file paths")
-        for name in names:
-            if name not in documents:
-                documents[name] = (
-                    (path.parent / name).read_text(encoding="utf-8").strip()
-                )
-                if not documents[name]:
-                    raise ValueError(f"Empty prompt file: {name}")
-    config["prompt_documents"] = documents
+    if "prompts" in config or any("scene_files" in task for task in config["tasks"].values()):
+        raise ValueError("Use prompt_template with a repository-relative path")
+    config["_prompt_template"] = load_prompt_template(config.get("prompt_template"))
     from .environment import environment_templates
 
     config["environments"] = environment_templates(config, path.parent)
-    for phase in ("practice", "exam"):
-        compose_prompts(config, phase, "Task instruction")
     return config

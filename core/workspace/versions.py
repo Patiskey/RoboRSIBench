@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ...policy.entrypoint import policy_entrypoint
 from .resources import INPUT_DIRS, task_directory
 
 
@@ -61,7 +62,7 @@ def _ignore_workspace_experience(root, directory, names):
 
 
 def copy_task_experience(current, inherited, key):
-    """Keep ancestor files frozen and publish this practice's reusable files."""
+    """Keep ancestor files frozen and publish this playground's reusable files."""
     scoped = current / key
     target = inherited / key
     if scoped.is_symlink() or (scoped.exists() and not scoped.is_dir()):
@@ -199,8 +200,7 @@ class Versions:
             code = Path(tmp) / "policy"
             shutil.copytree(source, code, symlinks=True, ignore=SOURCE_IGNORED)
             files = manifest(code)
-            if "agent.py" not in files:
-                raise ValueError("Missing policy entrypoint agent.py")
+            policy_entrypoint(code)
             for name, entry in files.items():
                 entry[1] &= ~0o222
                 (code / name).chmod(entry[1])
@@ -226,8 +226,9 @@ class Versions:
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("Invalid policy digest")
         code = self.root / "policies" / digest
-        if code.is_symlink() or not (code / "agent.py").is_file() or fingerprint(manifest(code)) != digest:
+        if code.is_symlink() or fingerprint(manifest(code)) != digest:
             raise ValueError("Frozen policy no longer matches its manifest")
+        policy_entrypoint(code)
         return code
 
     def freeze(
@@ -303,7 +304,7 @@ class Versions:
                 record = self.info(version)
                 donor = self.root / version / "code"
                 if not record["seen"] or record["seen"][-1] != task:
-                    raise ValueError(f"Expected a frozen practice version for {task}")
+                    raise ValueError(f"Expected a frozen playground version for {task}")
                 if manifest(donor) != record["files"]:
                     raise ValueError(f"Frozen experience for {task} does not match its manifest")
                 if record.get("policy_revision") != policy:
@@ -325,12 +326,12 @@ class Versions:
                 },
             )
 
-    def import_practice(self, parent, donor, version, task):
-        """Import an immutable practice version with exactly the required input revision."""
+    def import_playground(self, parent, donor, version, task):
+        """Import an immutable playground version with exactly the required input revision."""
         record = donor.info(version)
         if (record["parent"] != parent or record["seen"] != [*self.info(parent)["seen"], task]
                 or record.get("policy_revision") != self.info(parent).get("policy_revision")):
-            raise ValueError(f"Practice checkpoint for {task} does not match the required parent")
+            raise ValueError(f"Playground checkpoint for {task} does not match the required parent")
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             stage = Path(tmp) / "version"
             stage.mkdir()

@@ -1,8 +1,0 @@
-defaults: [../kitchen.yml, _self_]
-
-tasks:
-  B1: {parents: [A2, A3, A4]}
-  B2: {parents: [A4, A1]}
-  B3: {parents: [A2, A5]}
-  C1: {parents: [B1, B2, B3]}
-  C2: {parents: [B1, B3]}

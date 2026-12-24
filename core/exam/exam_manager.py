@@ -33,9 +33,10 @@ PUBLIC_SDK_FILES = (
     "core/interface/wire.py",
     "core/interface/process.py",
     "policy/base_policy/__init__.py",
-    "policy/base_policy/adapter.py",
-    "policy/base_policy/prompts.py",
-    "policy/base_policy/prompts.yml",
+    "policy/base_policy/agent.py",
+    "policy/observations.py",
+    "policy/inputs.py",
+    "policy/entrypoint.py",
     "policy/runner.py",
     "policy/sandbox.py",
 )
@@ -175,7 +176,7 @@ class ExamManager:
         timeout = self.session_timeout_s
         if timeout is None:
             return config
-        updated = {**config, "practice_coding_timeout_s": timeout, "exam_wall_seconds": timeout}
+        updated = {**config, "playground_coding_timeout_s": timeout, "exam_wall_seconds": timeout}
         policy = config.get("policy") or {}
         params = policy.get("params") or {}
         overrides = {
@@ -249,7 +250,7 @@ class ExamManager:
             seeds = (
                 exam_batches(self.config)[0]
                 if node["phase"] == "exam"
-                else self.config["practice_seeds"][:1]
+                else self.config["playground_seeds"][:1]
             )
             identity = (key if strict else name), tuple(seeds)
             if identity in checked:
@@ -303,8 +304,8 @@ class ExamManager:
             async with AsyncExitStack() as barrier:
                 for lock in dict.fromkeys(lane.lock for lane in lanes):
                     await barrier.enter_async_context(lock)
-                if len(lanes) == 1 and lanes[0].phase == "practice" and lanes[0].state in ("running", "settling"):
-                    await lanes[0].recover_practice(fault)
+                if len(lanes) == 1 and lanes[0].phase == "playground" and lanes[0].state in ("running", "settling"):
+                    await lanes[0].recover_playground(fault)
                     hz = getattr(backend, "control_hz", hz)
                     continue
                 for lane in lanes:
@@ -390,7 +391,7 @@ class ExamManager:
                         await lane.advance_submission()
                 for lane in lanes:
                     if lane.recorded_frames and (lane.state == "closed"
-                                                or (lane.phase == "practice" and lane.state == "finalizing")):
+                                                or (lane.phase == "playground" and lane.state == "finalizing")):
                         await lane.seal_recording(lane.reason)
             if all(lane.state == "closed" and not lane.recorded_frames for lane in lanes):
                 break
@@ -415,10 +416,10 @@ class ExamManager:
         directory.mkdir(parents=True)
         config = self.config
         phase = node["phase"]
-        continuation_file = self.directory / name / "practice-continuation.json"
+        continuation_file = self.directory / name / "playground-continuation.json"
         continuation = (
             checkpoint.read(continuation_file)
-            if phase == "practice" and continuation_file.is_file()
+            if phase == "playground" and continuation_file.is_file()
             else None
         )
         workspace_revision = version
@@ -427,10 +428,10 @@ class ExamManager:
             if (
                 continuation["input_version"] != version
                 or self.versions.info(workspace_revision)["parent"] != version
-                or not 0 <= continuation["used"] < config["practice_steps"]
-                or continuation["seed"] not in config["practice_seeds"]
+                or not 0 <= continuation["used"] < config["playground_steps"]
+                or continuation["seed"] not in config["playground_seeds"]
             ):
-                raise ValueError(f"Invalid practice continuation for {name}")
+                raise ValueError(f"Invalid playground continuation for {name}")
             seeds = [continuation["seed"]]
         wall_limits = [config.get("wall_seconds")]
         if phase == "exam":
@@ -440,8 +441,8 @@ class ExamManager:
             default=None,
         )
         seeds = seeds or (
-            config["practice_seeds"][:1]
-            if phase == "practice"
+            config["playground_seeds"][:1]
+            if phase == "playground"
             else config["exam_seeds"]
         )
         loaded_seeds = seeds
@@ -516,6 +517,8 @@ class ExamManager:
                             resources=initial[env].pop("task_resources", None),
                         )
                         if continuation:
+                            lane.resume_cache = continuation_file.parent.resolve() / ".cache" / f"coding-{env}"
+                            lane.resume_threads = dict(continuation.get("coding_threads", {}))
                             lane.used = continuation["used"]
                             lane.generation = continuation["generation"]
                             lane.attempts = list(continuation["attempts"])
@@ -523,12 +526,13 @@ class ExamManager:
                             lane.random = random.Random(continuation["original_seed"])
                             for scene in lane.attempts:
                                 if scene["seed_mode"] == "random":
-                                    lane.random.choice([seed for seed in config["practice_seeds"] if seed != scene["seed"]])
+                                    lane.random.choice([seed for seed in config["playground_seeds"] if seed != scene["seed"]])
                             lane._meter_episode = (lane.seed, lane.generation)
-                            journal.emit("practice.continued", env=env, generation=lane.generation,
+                            journal.emit("playground.continued", env=env, generation=lane.generation,
                                          seed=lane.seed, used=lane.used, previous=continuation["attempt_directory"])
                         lane.scope = f"{name}-{attempt_id}"
                         lane.feedback = initial[env]
+                        lane.update_policy_access()
                         lane.has_simulation_clock = "simulation_time_s" in initial[env]
                         lane.state = "running"
                         lane.deadline = deadline
@@ -586,7 +590,7 @@ class ExamManager:
                         if invalid[0]["failure_kind"] == "policy"
                         else "infrastructure_failed"
                     )
-            if phase == "practice" and not invalid:
+            if phase == "playground" and not invalid:
                 result["version"] = await lanes[0].freeze(node["task"], learning_parent=version)
                 journal.emit(
                     "version.frozen",
@@ -625,12 +629,12 @@ class ExamManager:
                 if source.is_file():
                     shutil.copyfile(source, directory / "runtime.log")
 
-    async def reuse_practice(self, key, node, parent, baseline):
-        source = Path(node["practice_checkpoint"])
+    async def reuse_playground(self, key, node, parent, baseline):
+        source = Path(node["playground_checkpoint"])
         source_plan = checkpoint.read(source.parent / "plan.json")
         source_node = source_plan["nodes"].get(source.name, {})
         if (source_plan["baseline"] != baseline or source_node.get("task") != node["task"]
-                or source_node.get("phase") != "practice" or source_node.get("source") != "baseline"):
+                or source_node.get("phase") != "playground" or source_node.get("source") != "baseline"):
             raise ValueError(f"{source} is not an independent checkpoint source for {node['task']}")
         root = self.directory / key
         marker = root / "complete.json"
@@ -645,14 +649,14 @@ class ExamManager:
             if source_status.is_file() and checkpoint.read(source_status).get("stage") in {
                 "failed", "interrupted", "completed", "completed_with_failures"
             } and not source_marker.is_file():
-                raise RuntimeError(f"Practice source ended without a completed checkpoint: {source}")
+                raise RuntimeError(f"Playground source ended without a completed checkpoint: {source}")
             await asyncio.sleep(5)
         saved = checkpoint.read(source_marker)
         if saved["status"] != "completed" or saved["input_version"] != parent:
-            raise ValueError(f"Invalid practice checkpoint at {source_marker}")
+            raise ValueError(f"Invalid playground checkpoint at {source_marker}")
         donor = Versions(source.parent / "versions")
         revision = await asyncio.to_thread(
-            self.versions.import_practice, parent, donor, saved["version"], node["task"]
+            self.versions.import_playground, parent, donor, saved["version"], node["task"]
         )
         workspace = root / "workspace-0"
         if workspace.is_dir() and Workspace.open(workspace).head != revision:
@@ -749,7 +753,7 @@ class ExamManager:
         reports = {}
         dependencies = {key: node["depends_on"] for key, node in plan.items()}
         priority = {}
-        if self.config.get("practice_roots_first"):
+        if self.config.get("playground_roots_first"):
             weights = {key: self.config[f"{node['phase']}_steps"] for key, node in plan.items()}
             priority = weights.copy()
             for key in reversed(tuple(TopologicalSorter(dependencies).static_order())):
@@ -788,7 +792,7 @@ class ExamManager:
                 node.get("parallel_checkpoint")
                 and not marker.exists()
                 and not checkpoint.attempts(root)
-                and not (root / "practice-continuation.json").is_file()
+                and not (root / "playground-continuation.json").is_file()
             ):
                 source = Path(node["parallel_checkpoint"]).resolve()
                 while not await asyncio.to_thread(
@@ -799,20 +803,20 @@ class ExamManager:
                 result = checkpoint.read(marker)
                 if result["input_version"] != revision:
                     raise ValueError(f"Checkpoint parent mismatch: {key}")
-                if node["phase"] == "practice":
+                if node["phase"] == "playground":
                     record = self.versions.info(result["version"])
                     if record["parent"] != revision:
                         raise ValueError(f"Checkpoint version mismatch: {key}")
                 return result
-            seeds = self.config["practice_seeds"][:1]
+            seeds = self.config["playground_seeds"][:1]
             past = checkpoint.attempts(root)
             for previous in past:
                 if not (previous / "attempt-result.json").exists():
                     checkpoint.seal_interrupted(previous, all_seeds)
-            if past and node["phase"] == "practice":
+            if past and node["phase"] == "playground":
                 last = checkpoint.read(past[-1] / "attempt-result.json")
                 if last["input_version"] != revision:
-                    raise ValueError(f"Practice input revision changed: {key}")
+                    raise ValueError(f"Playground input revision changed: {key}")
                 if (
                     last["status"] == "completed"
                     and self.versions.info(last["version"])["parent"] == revision
@@ -965,7 +969,7 @@ class ExamManager:
                     node = plan[key]
                     hold = held_tasks.get(node["task"])
                     blocked = sorted(unavailable.intersection(node["depends_on"]))
-                    if not slots and not hold and not blocked and not node.get("practice_checkpoint"):
+                    if not slots and not hold and not blocked and not node.get("playground_checkpoint"):
                         continue
                     ready.remove(key)
                     if hold or blocked:
@@ -981,8 +985,8 @@ class ExamManager:
                         graph.done(key)
                         continue
                     parent, revision = branches[node["source"]]
-                    if node.get("practice_checkpoint"):
-                        future = asyncio.create_task(self.reuse_practice(key, node, revision, baseline))
+                    if node.get("playground_checkpoint"):
+                        future = asyncio.create_task(self.reuse_playground(key, node, revision, baseline))
                         running[future] = key, None
                         continue
                     gpu = max(slots, key=slots.count)
@@ -1053,12 +1057,12 @@ class ExamManager:
                 result = reports.setdefault(
                     key, {**node, "status": "interrupted", "rows": []}
                 )
-                if node["phase"] == "practice":
+                if node["phase"] == "playground":
                     if not result["rows"]:
                         result["rows"] = [checkpoint.pending(
-                            self.config["practice_seeds"][0], result.get("error", result["status"])
+                            self.config["playground_seeds"][0], result.get("error", result["status"])
                         )]
-                    result["scoring"] = checkpoint.score_with_points(checkpoint.practice_rows(result["rows"]))
+                    result["scoring"] = checkpoint.score_with_points(checkpoint.playground_rows(result["rows"]))
                 elif "scoring" not in result:
                     result["rows"] = [
                         checkpoint.pending(seed, result.get("error", result["status"]))

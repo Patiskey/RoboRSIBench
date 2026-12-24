@@ -5,9 +5,9 @@ import io
 import time
 from contextlib import nullcontext
 
-from .action import native_action_types
-from .kinematics import ee_arms
-from .observation import PUBLIC_FIELDS, image_key
+from .action import native_action_types, validate_chassis_twist
+from .kinematics import describe_arm, ee_arms
+from .observation import image_key, observation_spec_from_keys
 
 
 def step_subscriptions(public):
@@ -32,33 +32,35 @@ def step_subscriptions(public):
     return keys
 
 
+def public_sensor_fields(task):
+    """A wrapped sensor can keep its native inputs and intermediate readings private."""
+    return {
+        sensor.name: fields
+        for sensor in getattr(getattr(task, "env_builder", None), "sensor_cfgs", ())
+        if (fields := getattr(sensor.wrapper, "public_fields", None)) is not None
+    }
+
+
 def policy_access(task, available, robot):
-    """Project a task's available keys onto the legacy convenience views."""
-    views = [f"view/{name}" for name in ("description", "arms", "kinematics")]
-    keys = set(task.resolve_policy_keys((*available, *views)))
-    roles = {"head_camera": "head", "left_camera": "left_wrist", "right_camera": "right_wrist"}
-    cameras = {}
-    for key in sorted(keys):
-        parts = key.split("/")
-        if len(parts) != 3 or parts[0] != "sensor" or parts[2] not in (
-            "rgb", "depth", "intrinsic_matrices", "pos_w", "quat_w_world"
-        ):
-            continue
-        _, name, _ = parts
-        prefix = f"sensor/{name}"
-        channels = {field: True for field in ("rgb", "depth") if f"{prefix}/{field}" in keys}
-        if all(f"{prefix}/{field}" in keys for field in ("intrinsic_matrices", "pos_w", "quat_w_world")):
-            channels["calibration"] = True
-            keys.add(f"view/camera/{name}")
-        if channels:
-            cameras[name] = {"role": roles.get(name, name), **channels}
+    """Derive views only from the entities the task actually publishes."""
+    restricted = public_sensor_fields(task)
+    keys = set()
+    for key in task.resolve_policy_keys(available):
+        if key.startswith("sensor/"):
+            _, name, field = key.split("/", 2)
+            if name in restricted and field not in restricted[name]:
+                continue
+        keys.add(key)
+    if any(key.startswith(f"robot/{robot}/") for key in keys):
+        keys.update(("view/description", "view/arms", "view/kinematics"))
+    for key in tuple(keys):
+        if key.startswith("sensor/") and key.endswith("/intrinsic_matrices"):
+            prefix = key.rsplit("/", 1)[0]
+            if f"{prefix}/pos_w" in keys and f"{prefix}/quat_w_world" in keys:
+                keys.add(f"view/camera/{prefix.split('/')[1]}")
     if f"robot/{robot}/chassis/pose" in keys:
         keys.add("view/chassis")
-    fields = [
-        field for field in PUBLIC_FIELDS
-        if f"view/{field}" in keys or f"robot/{robot}/{field}" in keys
-    ]
-    return {"keys": sorted(keys), "public": {"robot": robot, "fields": fields, "cameras": cameras}}
+    return {"keys": sorted(keys), "public": {"robot": robot, **observation_spec_from_keys(keys, robot)}}
 
 
 def projection_keys(public, robot):
@@ -157,11 +159,16 @@ def full_batch(commands, envs):
     """Complete the Session selection with masked rows for idle or rejected actions."""
     import torch
 
-    from roboevolve.interface import ActionCommand, ControlGroup, Wait
+    from roboevolve.interface import ActionCommand, CommandBatch, ControlGroup, Wait
     from roboevolve.interface.action import compose_actions
 
     if not commands:
         return Wait(1)
+    by_robot = {}
+    for command in commands:
+        by_robot.setdefault(command.robot_name, []).append(command)
+    if len(by_robot) > 1:
+        return CommandBatch(full_batch(batch, envs) for batch in by_robot.values())
     active = {env for command in commands for env in command.envs}
     missing = tuple(env for env in envs if env not in active)
     if missing:
@@ -203,6 +210,9 @@ class ExamTools:
             "check.result", {"name": args["check"], "env_ids": args["env_ids"]}, obs
         )
         robot = obs.metadata["robots"][args["robot"]]
+        arms = ee_arms(robot)
+        joint_counts = {g["name"]: len(g["joint_names"]) for g in robot.get("control_groups", ())
+                        if g.get("planner_config")}
         times = obs.read("world/simulation_time", env_ids=tuple(args["env_ids"])).tolist()
         scores = ([100 * value for value in check.progress] if args.get("score_from_progress")
                   else check.metadata["scores"])
@@ -210,7 +220,8 @@ class ExamTools:
             {
                 "joint_count": len(robot["joint_names"]),
                 "mobile_base": bool(robot.get("mobile_base")),
-                "ee_arms": ee_arms(robot),
+                "ee_arms": arms,
+                "ee_joint_counts": {arm: joint_counts[f"{arm}_arm"] for arm in arms},
                 "action_types": args.get("action_types") or native_action_types(len(robot["joint_names"]), robot.get("mobile_base")),
                 "score": float(s) if s is not None else None,
                 "success": bool(ok),
@@ -364,6 +375,9 @@ class ExamTools:
             )["observation"]
             for path in derived:
                 items[path], _ = project_key(path, projection, [])
+            if "view/kinematics" in items:
+                models = {arm: describe_arm(obs, robot, arm, env) for arm in ee_arms(description)}
+                items["view/kinematics"]["value"]["models"] = models
         # The control socket carries descriptors. The host owns this private temporary file.
         with open(args["buffer"], "r+b") if args.get("buffer") else nullcontext() as sink:
             for path in native:
@@ -396,53 +410,59 @@ class ExamTools:
             env = int(key)
             started = time.monotonic()
             try:
-                groups = {}
-                target_robot = next(iter(request["groups"]), "").rpartition("/")[0] or robot
-                qpos = obs.read(f"robot/{target_robot}/qpos", env_ids=(env,))
-                device = qpos.device
-                frame, targets = {}, {}
-                for name, group in request["groups"].items():
-                    name = name.rpartition("/")[2]
-                    if name.endswith("_ee"):
-                        targets[name.removesuffix("_ee")] = group["values"]
-                    else:
-                        frame[name] = group
-                if targets:
-                    frame["joint"], ik_failed[env] = self.manager.invoke(
-                        "exam.plan_ee", {"robot": target_robot, "env": env, "targets": targets}, obs
-                    )
-                    if ik_failed[env]:
-                        raise ValueError(f"EE planning failed for {', '.join(ik_failed[env])}")
-                for name, group in frame.items():
-                    values = torch.tensor(
-                        group["values"], device=device, dtype=torch.float32
-                    )[None, None]
-                    mask = group.get("mask")
-                    if mask is not None:
-                        mask = torch.tensor(mask, device=device, dtype=torch.bool)[
-                            None, None
-                        ]
-                    if name == "chassis" and (mobile := obs.metadata["robots"][target_robot].get("mobile_base")):
-                        if group["action_type"] != "twist":
-                            raise ValueError("Mobile chassis actions require a body-frame twist")
-                        if mask is None or mask.any():
-                            from ..navigation.service import Navigation
-                            Navigation.validate_velocity(mobile, group["values"])
-                    groups[name] = ControlGroup(values, mask, group["action_type"])
-                command = ActionCommand(obs.metadata["world_id"], (env,), target_robot, groups)
-                commands.append(command)
+                by_robot = {}
+                for path, stream in request["groups"].items():
+                    prefix, _, name = path.rpartition("/")
+                    by_robot.setdefault(prefix or robot, {})[name] = stream
+                # Build all commands before accepting any part of this environment's frame.
+                pending = []
+                for target_robot, streams in by_robot.items():
+                    groups = {}
+                    qpos = obs.read(f"robot/{target_robot}/qpos", env_ids=(env,))
+                    device = qpos.device
+                    frame, targets = {}, {}
+                    for name, group in streams.items():
+                        if name.endswith("_ee"):
+                            targets[name.removesuffix("_ee")] = group["values"]
+                        else:
+                            frame[name] = group
+                    if targets:
+                        frame["joint"], ik_failed[env] = self.manager.invoke(
+                            "exam.plan_ee", {"robot": target_robot, "env": env, "targets": targets}, obs
+                        )
+                        if ik_failed[env]:
+                            raise ValueError(f"EE planning failed for {', '.join(ik_failed[env])}")
+                    for name, group in frame.items():
+                        values = torch.tensor(
+                            group["values"], device=device, dtype=torch.float32
+                        )[None, None]
+                        mask = group.get("mask")
+                        if mask is not None:
+                            mask = torch.tensor(mask, device=device, dtype=torch.bool)[
+                                None, None
+                            ]
+                        if name == "chassis" and (mobile := obs.metadata["robots"][target_robot].get("mobile_base")):
+                            if group["action_type"] != "twist":
+                                raise ValueError("Mobile chassis actions require a body-frame twist")
+                            validate_chassis_twist(group["values"])
+                            if mask is None or mask.any():
+                                from ..navigation.service import Navigation
+                                Navigation.validate_velocity(mobile, group["values"])
+                        groups[name] = ControlGroup(values, mask, group["action_type"])
+                    command = ActionCommand(obs.metadata["world_id"], (env,), target_robot, groups)
+                    pending.append(command)
+                commands.extend(pending)
                 if request.get("trace_decode"):
                     decoded[env] = {
                         "seconds": time.monotonic() - started,
                         "groups": {
-                            name: {
+                            (name if cmd.robot_name == robot else f"{cmd.robot_name}/{name}"): {
                                 "values": group.values.tolist(),
-                                "mask": group.mask.tolist()
-                                if group.mask is not None
-                                else None,
+                                "mask": group.mask.tolist() if group.mask is not None else None,
                                 "action_type": group.action_type.value,
                             }
-                            for name, group in groups.items()
+                            for cmd in pending
+                            for name, group in cmd.groups.items()
                         },
                     }
             except (ValueError, TypeError) as exc:

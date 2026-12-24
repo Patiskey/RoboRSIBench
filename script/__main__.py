@@ -8,27 +8,17 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from ..core.config import DEFAULT, load
+from ..core.config import CONFIG_DIR, DEFAULT, PROTOCOLS, SCENES, load
 from ..core.exam.exam_manager import ExamManager
 from ..core.exam.plan import build_plan
 from ..core.interface.model import CodexGateway
 from ..core.workspace.versions import atomic_json
 
 
-PROTOCOLS = ("zero-shot", "direct", "transfer")
-SCENES = ("supermarket", "kitchen", "lab")
-
-
 def protocol_config(protocol, scene):
-    path = DEFAULT.parent / f"{scene}.yml"
-    if protocol == "transfer" and scene != "supermarket":
-        path = path.parent / "transfer" / path.name
-    config = load(path)
-    config["protocol"] = protocol
-    if protocol != "transfer":
-        for task in config["tasks"].values():
-            task["parents"] = []
-    return config
+    if scene not in SCENES:
+        raise ValueError(f"Unknown scene: {scene}")
+    return load(CONFIG_DIR / f"{scene}.yml", protocol=protocol)
 
 
 def plan_info(config, args):

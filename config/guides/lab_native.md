@@ -1,3 +1,0 @@
-# Laboratory robot and cameras
-
-Read `instruction.md` and the observation's `joint_names`, `control_groups`, and `action_types` before sending commands. Laboratory tasks use fixed robot mounts and task-specific RGB cameras. Revolute joints take radians and prismatic joints take metres. `qpos` follows the observed order. Use a boolean `valid_mask` for partial joint updates. Read a new observation after each reset. On multi-robot scenes, use the qualified action groups advertised in `action_types` and the corresponding ordered joint state in `other_robots`. For example, `step({"groups": {"cap_arm/joint": {"values": targets}}})` sets the cap arm's joint targets. Send one robot per action call. Previously commanded joint targets persist while another robot is controlled.

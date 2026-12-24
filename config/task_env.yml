@@ -1,4 +1,0 @@
-# Runtime cadence, task options and sensors come from the registered task's runtime profile.
-runtime:
-  runtime_manager:
-    device_capacity: 1

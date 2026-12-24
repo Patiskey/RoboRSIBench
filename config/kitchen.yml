@@ -1,8 +1,4 @@
-# Independent scene tasks. Add parents in a campaign YAML to evaluate transfer.
-defaults: [exam_base.yml, base_policy.yml, _self_]
-
-prompts:
-  scene_files: [guides/aloha_agilex.md, guides/aloha_agilex_mobile.md]
+defaults: [base.yml, _self_]
 
 tasks:
   A1: {id: kitchen.A_place_ingredient, parents: []}
@@ -10,8 +6,8 @@ tasks:
   A3: {id: kitchen.A_retrieve_spice, parents: []}
   A4: {id: kitchen.A_carry_pot, parents: []}
   A5: {id: kitchen.A_pour_potato, parents: []}
-  B1: {id: kitchen.B_search_drawers, parents: []}
-  B2: {id: kitchen.B_swap_pots, parents: []}
-  B3: {id: kitchen.B_make_coffee, parents: []}
-  C1: {id: kitchen.C_fry_meat, parents: []}
-  C2: {id: kitchen.C_clear_dishes, parents: []}
+  B1: {id: kitchen.B_search_drawers, parents: [A2, A3, A4]}
+  B2: {id: kitchen.B_swap_pots, parents: [A4, A1]}
+  B3: {id: kitchen.B_make_coffee, parents: [A2, A5]}
+  C1: {id: kitchen.C_fry_meat, parents: [B1, B2, B3]}
+  C2: {id: kitchen.C_clear_dishes, parents: [B1, B3]}

@@ -1,0 +1,12 @@
+system: |-
+  Use the public robot observations and advertised tools to solve the task. For action submit qpos in observed joint_names order with optional boolean valid_mask (single frame held for steps, or trajectory [T, D]). For a mobile base, action also accepts native groups.chassis with action_type twist and body-frame values [vx, wz] in m/s and rad/s. The target persists until replaced or the attempt ends. Send [0,0] to stop. For done or give_up pass seed_mode ('same' or 'random'). For Playground finish pass status and optionally generation and reason. Use only advertised tools.
+
+  {protocol}
+task: |-
+  {instruction}
+
+  {environments}
+
+  {embodiments}
+
+  {sensors}

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import shutil
 import time
 import uuid
 from collections import deque
@@ -16,31 +17,29 @@ from pathlib import Path
 from roboevolve.configs.task_runtime import task_runtime_profile
 from roboevolve.utils.routing import PathRouter
 
-from ..config import DEFAULT_PRACTICE_CODING_TIMEOUT_S, NAVIGATION_TOOLS
+from ..config import DEFAULT_PLAYGROUND_CODING_TIMEOUT_S
 from ..prompts import compose_platform, compose_prompts
 from ..interface.action import ActionStream, requested_steps
-from ..navigation import velocity_action
 from ..interface.model import CodexGateway
 from ..interface.physics_failure import RolloutFailure, RolloutPhysicsFailure
 from ..interface.observation import (
     EXAM_KEYS,
+    available_read_keys,
     ObservationFieldUnavailable,
     ObservationFrameExpired,
-    assemble_observation,
+    ObservationPermissionError,
     compact_observation_spec,
     filter_observation,
     native_read_request,
-    normalize_observation_spec,
+    requested_keys,
     policy_permissions,
     restrict_access,
     task_readings,
     observation_spec_from_public,
     project_key,
     read_selection,
-    rollout_selection,
-    select_items,
 )
-from ..interface.wire import public_receipt, receive, send, write_frame
+from ..interface.wire import public_receipt, receive, send
 from ..logger.attempts import PolicyAttempts
 from ..workspace.resources import resolve_resource_instruction, resource_hint, resource_paths
 from ..workspace.versions import atomic_json
@@ -48,7 +47,6 @@ from .worker import PolicyWorker
 
 LIMIT_MESSAGE = "Action 步数已达上限，请迅速整理最终代码，并调用 finish"
 HEARTBEAT_INTERVAL_S = 30
-ACTION_TOOLS = ("action", "navigation.velocity")
 
 
 class RequestRejected(ValueError):
@@ -95,11 +93,9 @@ class Exam:
             model,
         )
         self.public_robot = "robot"
-        self.policy_available_keys = frozenset()
         self.effective_observation_spec = {"fields": [], "cameras": {}}
+        self.feedback = {"score": 0, "success": False}
         self.update_policy_access()
-        self.observation_negotiated = False
-        self._observation_locked = False
         self._backend_accepts_spec = self._probe_backend_observe_spec()
         self.clock = clock
         self.started = clock()
@@ -110,7 +106,6 @@ class Exam:
         self.state = "opening"
         self.used = self.generation = 0
         self.random = random.Random(seed)
-        self.feedback = {"score": 0, "success": False}
         self.max_score = None
         self.peak = self.auto_reset = None
         self.fault_handled = asyncio.Event()
@@ -128,6 +123,8 @@ class Exam:
         self.external = PolicyAttempts()
         self.model_requests = {}
         self.coding_sessions = {}
+        self.resume_threads = {}
+        self.resume_cache = None
         self.limit_ref = None
         self.observation_error = None
         self._meter_episode = (seed, 0)
@@ -147,15 +144,10 @@ class Exam:
         self.router = PathRouter()
         self.router.register("request.status", self._request_status)
         self.router.register("action", self.step, needs_id=True)
-        self.router.register("observation.read", self._read_observation)
-        self.router.register("task.info", self._task_info)
-        self.router.register("resource.images", self._read_reference_images)
-        self.router.register("observe", self._observe)
-        self.router.register("observe.configure", self._configure_observation)
+        self.router.register("read", self._read_observation)
         self.router.register("navigation.map", self._navigation_map)
-        self.router.register("navigation.velocity", self.step, needs_id=True, velocity=True)
         self.router.register("robot.plan_ee", self._plan_ee)
-        self.router.register("robot.kinematics", self._kinematics)
+        self.router.register("robot.plan_motion", self._plan_motion)
         self.router.register("policy.record", self._record_policy, needs_id=True)
         self.router.register("model.open", self._open_model)
         self.router.register("model.call", self._call_model, needs_id=True, attachments=True)
@@ -210,6 +202,7 @@ class Exam:
             context["scene"] = info["scene"]
         self.reference_images = await asyncio.to_thread(
             self.workspace.publish_task_inputs, documents, self.task_resources,
+            {**info, "generation": self.generation},
         )
         self.attempt_prompts[self.generation] = context
 
@@ -222,8 +215,10 @@ class Exam:
     async def start_policy(self, stack, sockets, sdk, gpu, *, no_sandbox=False):
         """Own this env's socket, diagnostics and policy process lifetime."""
         env = self.env
-        self.coding_directory = Path(sockets) / f"coding-{env}"
-        self.coding_directory.mkdir(mode=0o700)
+        # IPC is ephemeral. Hosted Codex sessions belong to this attempt, outside
+        # the policy worktree and any transferable experience.
+        self.coding_directory = self.journal.directory.resolve() / ".cache" / f"coding-{env}"
+        self.coding_directory.mkdir(mode=0o700, parents=True)
         policy_section = self.config.get("policy") or {}
         policy_runtime_cfg = {
             key: policy_section[key]
@@ -234,8 +229,8 @@ class Exam:
             policy_runtime_cfg["inherited_experience"] = self.workspace.versions.workspace_experience_files(
                 self.input_version
             )
-        if self.phase == "practice" and self.deadline is not None:
-            policy_runtime_cfg["practice_deadline_monotonic"] = (
+        if self.phase == "playground" and self.deadline is not None:
+            policy_runtime_cfg["playground_deadline_monotonic"] = (
                 time.monotonic() + max(0.0, self.deadline - self.clock())
             )
         path = str(Path(sockets) / f"{env}.sock")
@@ -344,27 +339,27 @@ class Exam:
 
     @property
     def limit_message(self):
-        if self.phase == "practice":
+        if self.phase == "playground":
             return LIMIT_MESSAGE
         if self.state in ("running", "finalizing"):
             return "当前考试 seed 的 Action 步数已达上限，请复核末帧并调用 done 或 give_up"
         return "当前考试 seed 的 Action 步数已达上限，已自动收卷"
 
     def finalizes_at(self, reason):
-        return self.phase == "practice" or reason == "step_limit"
+        return self.phase == "playground" or reason == "step_limit"
 
     def exam_metadata(self, state=None):
         state = state or self.state
-        final_tools = ("finish", "navigation.map") if self.phase == "practice" else ("done", "give_up")
+        final_tools = ("finish", "navigation.map") if self.phase == "playground" else ("done", "give_up")
         return {
             "phase": self.phase,
-            **({"seed": self.seed} if self.phase == "practice" else {}),
+            **({"seed": self.seed} if self.phase == "playground" else {}),
             "generation": self.generation,
             "step_budget": self.budget,
             "tools": [t for t in self.config["tools"]
                       if (state == "running" or (state == "finalizing" and t in final_tools))
-                      and (t not in NAVIGATION_TOOLS or self.navigation_available(t))
-                      and (self.phase == "practice" or t not in ("reset", "finish"))],
+                      and (t != "navigation.map" or self.map_available())
+                      and (self.phase == "playground" or t not in ("reset", "finish"))],
         }
 
     def _probe_backend_observe_spec(self):
@@ -413,13 +408,20 @@ class Exam:
         access = getattr(self.backend, "policy_access", None)
         if access is not None:
             access = restrict_access(access, policy_permissions(self.config))
-            self.policy_available_keys = frozenset(access["keys"])
             public = access["public"]
             self.public_robot = public["robot"]
             self.effective_observation_spec = compact_observation_spec(observation_spec_from_public(public))
 
+        self.policy_available_keys = available_read_keys(
+            access["keys"] if access is not None else (), playground=self.phase == "playground"
+        )
+
+        # Navigation is derived from the granted base and head camera of a mobile world.
+        if self.map_available():
+            self.policy_available_keys |= {"sensor/navigation/map"}
+
     def authorize(self, paths):
-        return read_selection(paths, self.policy_available_keys, practice=self.phase == "practice")
+        return read_selection(paths, self.policy_available_keys)
 
     def _closed_request(self, message):
         if self.state == "settling":
@@ -457,7 +459,8 @@ class Exam:
         return {**info, "status": status, "execution_state": "unknown", "executed_steps": None}, []
 
     async def live_fields(self, keys, header):
-        native = [key for key in keys if not key.startswith("exam/")]
+        map_key = "sensor/navigation/map"
+        native = [key for key in keys if key != map_key and not key.startswith("exam/")]
         items, blobs = {}, []
         if hasattr(self.backend, "read_fields"):
             if native:
@@ -489,6 +492,12 @@ class Exam:
                         item["index"] = len(blobs)
                         blobs.extend(data)
                     items[path] = item
+        if map_key in keys:
+            packet, png = await self._map_packet()
+            if packet["frame"] != header["frame"]:
+                raise ObservationFrameExpired("Navigation map and observation frames differ")
+            items[map_key] = {"format": "navigation_map", "value": packet, "index": len(blobs)}
+            blobs.append(png)
         if "exam/prompts" in keys:
             header["prompts"] = self._frame_prompts(header)
         for key in keys:
@@ -507,15 +516,14 @@ class Exam:
         return items, blobs
 
     async def read(self, args):
-        if set(args) - {"keys", "path", "ref", "capture_ref"} or ("keys" in args) == ("path" in args):
+        if set(args) - {"keys", "ref", "capture_ref"} or "keys" not in args:
             raise ValueError("Specify observation keys and optionally a frame reference")
-        keys = self.authorize(args.get("keys", args.get("path")))
+        keys = self.authorize(args["keys"])
         if "ref" in args and not isinstance(args["ref"], str):
             raise ValueError("Invalid observation reference")
         capture = args.get("capture_ref", False)
         if type(capture) is not bool:
             raise ValueError("capture_ref must be boolean")
-        self._observation_locked = True
         ref = args.get("ref", self.limit_ref if self.state != "running" else None)
         items, media = {}, []
         if ref is not None:
@@ -535,6 +543,9 @@ class Exam:
                         media.extend(data)
                     items[path] = item
             else:
+                for path, item in saved.items():
+                    if item.get("unavailable"):
+                        raise ObservationFieldUnavailable(path)
                 items.update(saved)
                 if "exam/prompts" in keys and "instruction" in header:
                     header["prompts"] = self._frame_prompts(header)
@@ -567,15 +578,26 @@ class Exam:
 
     async def capture_frame(self, *, state=None, keys=()):
         header = self.frame_header(state)
-        items, media = await self.live_fields(keys, header) if keys else ({}, [])
+        try:
+            items, media = await self.live_fields(keys, header) if keys else ({}, [])
+        except ObservationFieldUnavailable:
+            # An absent optional channel must not invalidate an executed action.
+            # Only split the batch on this exceptional path, under the same frame lock.
+            items, media = {}, []
+            for path in keys:
+                try:
+                    row, blobs = await self.live_fields([path], header)
+                except ObservationFieldUnavailable:
+                    items[path] = {"unavailable": True}
+                    continue
+                item = row[path]
+                if "index" in item:
+                    item = {**item, "index": item["index"] + len(media)}
+                items[path] = item
+                media.extend(blobs)
         ref = await asyncio.to_thread(self.journal.save_fields, self.env, header, items, media)
         observation = {k: header[k] for k in ("frame", "phase", "step_budget")}
-        return observation, ref, items, media
-
-    def review_keys(self):
-        spec = self.effective_observation_spec or {"fields": [], "cameras": {}}
-        _, keys = rollout_selection(spec, spec, robot=self.public_robot, practice=False)
-        return list(dict.fromkeys((*keys, *sorted(self.policy_available_keys))))
+        return observation, ref
 
     async def complete_action(self, *, interrupted=None, rejected=None):
         """Called while the World lock holds the last acknowledged frame in place."""
@@ -584,20 +606,20 @@ class Exam:
             return
         terminal = interrupted in ("step_limit", "wall_limit")
         state = ("finalizing" if self.finalizes_at(interrupted) else "closed") if terminal else None
-        keys = action["read_keys"]
-        snapshot_keys = keys
-        if interrupted == "step_limit" and self.phase == "exam":
-            # Preserve the full granted view while the world lock holds this frame.
-            snapshot_keys = list(dict.fromkeys([*keys, *self.review_keys()]))
-        observation, ref, items, media = await self.capture_frame(state=state, keys=snapshot_keys)
-        if snapshot_keys != keys:
-            items, media = select_items(items, keys, media.__getitem__)
+        # Freeze the authorized frame before the world lock is released. Only
+        # read() selects fields and sends observations to the policy.
+        capture = action["capture_ref"] or (interrupted and any(a["capture_ref"] for a in self.actions))
+        if terminal or capture:
+            keys = sorted(k for k in self.policy_available_keys if not k.startswith("exam/"))
+            observation, ref = await self.capture_frame(state=state, keys=keys)
+        else:
+            observation, ref = {"frame": self.feedback["frame"]}, None
         if terminal:
             self.terminal_frame, self.limit_ref = observation, ref
         self.actions.popleft()
         receipt_state = state or {"attempt_closed": "settling", "scene_closed": "closed"}.get(
             interrupted, self.state)
-        self.resolve_action(action, observation, ref, items, media, interrupted=interrupted,
+        self.resolve_action(action, observation, ref, interrupted=interrupted,
                             rejected=rejected, state=receipt_state)
         if not interrupted:
             if self.actions:
@@ -611,16 +633,16 @@ class Exam:
             if not self.actions:
                 break
             action = self.actions.popleft()
-            self.resolve_action(action, observation, ref, {}, [], interrupted=interrupted, state=receipt_state)
+            self.resolve_action(action, observation, ref, interrupted=interrupted, state=receipt_state)
         if completed:
-            # Complete the interrupted requests before reporting the phase change.
+            # Drain interrupted requests before closing the session or opening review.
             await asyncio.wait(completed)
 
-    def resolve_action(self, action, observation, ref, items, media, *, interrupted, rejected=None, state=None):
+    def resolve_action(self, action, observation, ref, *, interrupted, rejected=None, state=None):
         budget = self.budget
         receipt = {
             "request_id": action["id"],
-            **({"seed": self.seed} if self.phase == "practice" else {}),
+            **({"seed": self.seed} if self.phase == "playground" else {}),
             "requested_steps": action["stream"].steps,
             "admitted_steps": action.get("admitted", 0),
             "executed_steps": action["executed"],
@@ -629,8 +651,7 @@ class Exam:
             "first_control_frame": action.get("first_control_frame"),
             "budget_before": action.get("budget_before", budget),
             "budget_after": budget,
-            "observation_ref": ref,
-            "observation": {**observation, "items": items} if items else observation,
+            **({"observation_ref": ref} if ref and action["capture_ref"] else {}),
             "session_state": state or self.state,
             "session_reason": interrupted if interrupted in ("step_limit", "wall_limit") else self.reason,
         }
@@ -656,7 +677,7 @@ class Exam:
             receipt["end_frame"] = self.auto_reset["last_frame"]
             if action.get("awaiting_ack") and self.auto_reset["reason"] == "runtime_failure":
                 receipt.update(execution_state="unknown", executed_steps=None)
-        action["future"].set_result((receipt, media))
+        action["future"].set_result((receipt, []))
 
     def fail(self, kind, message):
         if self.state == "closed":
@@ -755,8 +776,8 @@ class Exam:
         finalizing = self.finalizes_at(reason)
         state = "finalizing" if finalizing else "closed"
         if self.terminal_frame is None:
-            keys = self.review_keys() if self.phase == "exam" and finalizing else ()
-            self.terminal_frame, self.limit_ref, _, _ = await self.capture_frame(state=state, keys=keys)
+            keys = sorted(self.policy_available_keys) if self.phase == "exam" and finalizing else ()
+            self.terminal_frame, self.limit_ref = await self.capture_frame(state=state, keys=keys)
         if not finalizing:
             self.close(reason, keep_coder=keep_coder)
         else:
@@ -772,33 +793,10 @@ class Exam:
         event = "closed" if self.state == "closed" else "finalizing"
         self.journal.emit(event, env=self.env, reason=reason, budget=self.budget,
                           observation_ref=self.limit_ref)
-        if finalizing or not keep_coder:
-            self.notify_limit(event)
-
-    def notify_limit(self, event):
-        if self.writer and not self.writer.is_closing():
-            write_frame(
-                self.writer,
-                {
-                    "event": event,
-                    "reason": self.reason,
-                    "budget": self.budget,
-                    "observation_ref": self.limit_ref,
-                    **({"remaining_seconds": max(0, self.deadline - self.clock())}
-                       if event == "finalizing" and self.deadline is not None else {}),
-                    "message": self.limit_message
-                    if self.reason == "step_limit"
-                    else "Wall time expired",
-                },
-            )
 
     async def _read_observation(self, args):
         async with self.lock:
-            packet, media = await self.read(args)
-            if "path" in args:
-                item = packet["items"][args["path"]]
-                return {"frame": packet["frame"], **{k: v for k, v in item.items() if k != "index"}}, media
-            return packet, media
+            return await self.read(args)
 
     def _reference_payload(self):
         manifest, media = [], []
@@ -806,25 +804,6 @@ class Exam:
             manifest.append({"path": path, "sha256": hashlib.sha256(image).hexdigest()})
             media.append(image)
         return manifest, media
-
-    async def _read_reference_images(self, args):
-        if args:
-            raise ValueError("Task reference images take no arguments")
-        async with self.lock:
-            if self.state not in ("running", "finalizing"):
-                raise self._closed_request("Scene is closed")
-            manifest, media = self._reference_payload()
-            return {"generation": self.generation, "images": manifest}, media
-
-    async def _task_info(self, args):
-        if args:
-            raise ValueError("Task information takes no arguments")
-        async with self.lock:
-            if self.state not in ("running", "finalizing"):
-                raise self._closed_request("Scene is closed")
-            if "instruction" not in self.feedback and hasattr(self.backend, "observe"):
-                await self._backend_observe(images=False, spec={"fields": [], "cameras": {}})
-            return self.public_task_info(), []
 
     async def _open_model(self, args):
         if self.state not in ("running", "finalizing"):
@@ -837,8 +816,21 @@ class Exam:
             raise ValueError("Invalid workspace permission")
         handle = uuid.uuid4().hex
         options = {"agent": "codex", "role": "policy", **args}
-        self.coding_sessions[handle] = {"options": options, "handle": handle, "thread": None,
-                                        "home": self.coding_directory / handle, "busy": False}
+        home = self.coding_directory / handle
+        thread = self.resume_threads.get(options["role"])
+        if thread:
+            # The host stages only the requested transcript under this attempt.
+            thread = str(uuid.UUID(thread))
+            source = self.resume_cache / thread / ".codex/sessions"
+            matches = list(source.glob(f"*/*/*/rollout-*-{thread}.jsonl"))
+            if len(matches) != 1 or not matches[0].is_file() or matches[0].resolve() != matches[0]:
+                raise ValueError("Missing or invalid Codex thread checkpoint")
+            target = home / ".codex/sessions" / matches[0].relative_to(source)
+            target.parent.mkdir(parents=True, mode=0o700)
+            await asyncio.to_thread(shutil.copyfile, matches[0], target)
+            del self.resume_threads[options["role"]]
+        self.coding_sessions[handle] = {"options": options, "handle": handle, "thread": thread,
+                                        "home": home, "busy": False}
         self.journal.emit("model.opened", env=self.env, handle=handle, settings=options)
         return {"handle": handle, **options}, []
 
@@ -906,9 +898,9 @@ class Exam:
                 timeout = call_args.get("timeout_s", 1800)
                 if type(timeout) not in (int, float) or not 0 < timeout <= 28800:
                     raise ValueError("Invalid coding timeout")
-                if self.phase == "practice" and self.limit == 6000 and self.state == "running":
-                    practice_timeout = self.config.get("practice_coding_timeout_s", DEFAULT_PRACTICE_CODING_TIMEOUT_S)
-                    timeout = practice_timeout if stop_on_finalizing else min(timeout, practice_timeout)
+                if self.phase == "playground" and self.limit == 6000 and self.state == "running":
+                    playground_timeout = self.config.get("playground_coding_timeout_s", DEFAULT_PLAYGROUND_CODING_TIMEOUT_S)
+                    timeout = playground_timeout if stop_on_finalizing else min(timeout, playground_timeout)
                 deadline = self.deadline
                 remaining = deadline - self.clock() if deadline is not None else timeout
                 call_args["timeout_s"] = min(timeout, remaining)
@@ -1027,96 +1019,93 @@ class Exam:
             self.policy_events[args["kind"]] += 1
             return {"recorded": True}, []
 
-    async def _configure_observation(self, args):
-        async with self.lock:
-            if self.state not in ("running", "finalizing"):
-                raise ValueError("Observation negotiation requires an active session")
-            if self._observation_locked:
-                raise ValueError(
-                    "Observation specification is already locked for this session"
-                )
-            if not isinstance(args, dict):
-                raise ValueError("Expected observation specification object")
-            normalize_observation_spec(args, allow_partial=True)
-            self.observation_negotiated = True
-            self._observation_locked = True
-            self.journal.emit(
-                "observation.negotiated",
-                env=self.env,
-                seed=self.seed,
-                requested=args,
-                effective=self.effective_observation_spec,
-                policy_available_keys=sorted(self.policy_available_keys),
-            )
-            return {"observation_spec": self.effective_observation_spec, "robot": self.public_robot,
-                    "phase": self.phase, "policy_available_keys": sorted(self.policy_available_keys)}, []
-
-    def navigation_available(self, tool):
+    def map_available(self):
         spec = self.effective_observation_spec or {}
         head = self.feedback.get("navigation_camera")
-        if tool not in self.config["tools"] or "chassis" not in spec.get("fields", ()):
+        rules = policy_permissions(self.config).get("sensors", {})
+        if not head or "map" not in requested_keys(rules, "navigation"):
             return False
-        if tool == "navigation.velocity":
-            return self.feedback.get("mobile_base", False) and "action" in self.config["tools"]
-        return bool(head and spec.get("cameras", {}).get(head, {}).get("rgb"))
+        if "navigation.map" not in self.config["tools"] or "chassis" not in spec.get("fields", ()):
+            return False
+        return bool(spec.get("cameras", {}).get(head, {}).get("rgb"))
 
     async def _navigation_map(self, args):
         async with self.lock:
             if args:
                 raise ValueError("navigation.map takes no arguments")
-            available_phase = self.state == "running" or (self.phase == "practice" and self.state == "finalizing")
+            available_phase = self.state == "running" or (self.phase == "playground" and self.state == "finalizing")
             if not available_phase:
                 raise self._closed_request("Scene is closed")
-            if not self.navigation_available("navigation.map"):
-                raise PermissionError("Navigation map is unavailable in this session")
-            self._observation_locked = True
-            reply = await self.backend.invoke(self.env, "navigation.map")
-            if "error" in reply:
-                raise RequestRejected("BACKEND_ERROR", reply["error"])
-            png = base64.b64decode(reply.pop("image_png"), validate=True)
+            reply, png = await self._map_packet()
             return reply, [png]
+
+    async def _map_packet(self):
+        # Both callers hold the world lock. Never fetch a live map for a saved frame.
+        if not self.map_available():
+            raise PermissionError("Navigation map is unavailable in this session")
+        reply = await self.backend.invoke(self.env, "navigation.map")
+        if "error" in reply:
+            raise RequestRejected("BACKEND_ERROR", reply["error"])
+        png = base64.b64decode(reply.pop("image_png"), validate=True)
+        return reply, png
+
+    def _planning_access(self):
+        if self.state != "running":
+            raise self._closed_request("Planning requires a current running scene")
+        if not {"qpos", "arms", "kinematics"}.issubset(self.effective_observation_spec["fields"]):
+            raise RequestRejected("TOOL_UNAVAILABLE", "Planning is not published for this session")
+
+    def _check_targets(self, targets):
+        if not isinstance(targets, dict) or not targets:
+            raise ValueError("Expected EE targets by arm")
+        groups = {f"{arm}_ee": {"action_type": "pose", "values": row} for arm, row in targets.items()}
+        stream = ActionStream.parse({"groups": groups}, joints=self.feedback.get("joint_count"),
+                                    mobile=False, ee_arms=self.feedback.get("ee_arms", ()))
+        if any(not isinstance(row, list) or len(row) != 8 or isinstance(row[0], list)
+               for row in targets.values()) or stream.length != 1:
+            raise ValueError("EE planning accepts one simultaneous frame")
+
+    def _check_arm_joints(self, name, vectors, arms):
+        if not isinstance(vectors, dict) or not vectors.keys() <= set(arms):
+            raise ValueError(f"{name} must map target arm names to joint vectors")
+        counts = self.feedback.get("ee_joint_counts", {})
+        for arm, vector in vectors.items():
+            if (not isinstance(vector, list) or len(vector) != counts.get(arm)
+                    or any(type(x) not in (float, int) or not -3.4028234e38 <= x <= 3.4028234e38 for x in vector)):
+                raise ValueError(f"Invalid {name} for {arm}: expected one finite value per arm joint")
 
     async def _plan_ee(self, args):
         async with self.lock:
-            self._observation_locked = True
-            if self.state != "running":
-                raise self._closed_request("EE planning requires a current running scene")
-            if not {"qpos", "arms", "kinematics"}.issubset(
-                self.effective_observation_spec["fields"]
-            ):
-                raise RequestRejected("TOOL_UNAVAILABLE", "EE planning is not published for this session")
+            self._planning_access()
+            if set(args) - {"targets", "seed_joints"}:
+                raise ValueError("Expected targets and optional seed_joints")
             targets = args.get("targets")
-            if set(args) != {"targets"} or not isinstance(targets, dict) or not targets:
-                raise ValueError("Expected EE targets by arm")
-            groups = {f"{arm}_ee": {"action_type": "pose", "values": row} for arm, row in targets.items()}
-            stream = ActionStream.parse({"groups": groups}, joints=self.feedback.get("joint_count"),
-                                        mobile=False, ee_arms=self.feedback.get("ee_arms", ()))
-            if any(not isinstance(row, list) or len(row) != 8 or isinstance(row[0], list)
-                   for row in targets.values()) or stream.length != 1:
-                raise ValueError("EE planning accepts one simultaneous frame")
-            joint, failed = await self.backend.plan_ee(self.env, targets)
+            self._check_targets(targets)
+            seeds = args.get("seed_joints")
+            if seeds is not None:
+                self._check_arm_joints("seed_joints", seeds, targets)
+            joint, failed = await self.backend.plan_ee(self.env, targets, seed_joints=seeds)
             return {"joint": None if failed else joint, "ik_failed_arms": failed}, []
 
-    async def _kinematics(self, args):
+    async def _plan_motion(self, args):
         async with self.lock:
-            self._observation_locked = True
-            if self.state != "running":
-                raise self._closed_request("Kinematics request requires a current running scene")
-            if "kinematics" not in self.effective_observation_spec["fields"]:
-                raise RequestRejected("TOOL_UNAVAILABLE", "Kinematics is not published for this session")
-            if set(args) != {"arm"} or not isinstance(args["arm"], str):
-                raise ValueError("Expected an arm name")
-            model = await self.backend.kinematics(args["arm"])
-            if "error" in model:
-                raise ValueError(model["error"])
-            return model, []
-
-    async def _observe(self, args):
-        async with self.lock:
-            spec, keys = rollout_selection(args, self.effective_observation_spec or {"fields": [], "cameras": {}},
-                                           robot=self.public_robot, practice=self.phase == "practice")
-            packet, blobs = await self.read({"keys": keys, **{k: args[k] for k in ("ref", "capture_ref") if k in args}})
-            return assemble_observation(spec, packet, blobs)
+            self._planning_access()
+            if set(args) - {"start_joints"} not in ({"targets"}, {"target_joints"}):
+                raise ValueError("Specify targets or target_joints and optionally start_joints")
+            if "targets" in args:
+                goals = args["targets"]
+                self._check_targets(goals)
+            else:
+                goals = args["target_joints"]
+                self._check_arm_joints("target_joints", goals, self.feedback.get("ee_arms", ()))
+                if not goals:
+                    raise ValueError("Expected at least one target arm")
+            if "start_joints" in args:
+                self._check_arm_joints("start_joints", args["start_joints"], goals)
+            result = await self.backend.invoke(self.env, "exam.plan_motion", **args)
+            if "error" in result:
+                raise RequestRejected(result["code"], result["error"])
+            return result, []
 
     def _terminal_declaration(self, args, status):
         """Bind an explicit judgment to a scene this lane has actually run."""
@@ -1156,14 +1145,14 @@ class Exam:
         async with self.lock:
             if "finish" not in self.config["tools"]:
                 raise RequestRejected("TOOL_UNAVAILABLE", "Tool is not published")
-            if self.phase != "practice":
+            if self.phase != "playground":
                 raise PermissionError("finish is unavailable in exam; use done or give_up to end this seed")
             if self.state not in ("running", "finalizing"):
                 raise self._closed_request("Scene is closed")
             if self.state == "finalizing" and self.deadline is not None and self.clock() >= self.deadline:
                 self.auto_frozen = True
                 self.close(self.reason)
-                raise RequestRejected("REVIEW_EXPIRED", "Practice review deadline has expired")
+                raise RequestRejected("REVIEW_EXPIRED", "Playground review deadline has expired")
             declaration, source = self._terminal_declaration(args, args.get("status"))
             await self.complete_action(interrupted="scene_closed")
             self.declaration, self.declaration_source = declaration, source
@@ -1178,7 +1167,7 @@ class Exam:
             include_attempt = args.get("include_settled_attempt", False)
             if type(include_attempt) is not bool:
                 raise ValueError("include_settled_attempt must be boolean")
-            if include_attempt and self.phase != "practice":
+            if include_attempt and self.phase != "playground":
                 raise PermissionError("Settled attempt details are available only in Playground")
             if tool == "reset" and self.phase == "exam":
                 raise PermissionError("reset is unavailable in exam; use done or give_up to end this seed")
@@ -1201,9 +1190,9 @@ class Exam:
             mode = args.get("seed_mode")
             if mode not in ("same", "random"):
                 raise ValueError("Expected seed_mode same or random")
-            choices = [s for s in self.config["practice_seeds"] if s != self.seed]
-            if self.phase == "practice" and mode == "random" and not choices:
-                raise ValueError("Random reset requires another practice seed")
+            choices = [s for s in self.config["playground_seeds"] if s != self.seed]
+            if self.phase == "playground" and mode == "random" and not choices:
+                raise ValueError("Random reset requires another playground seed")
             declaration, source = self._terminal_declaration(args, tool) if self.phase == "exam" else (None, None)
             await self.complete_action(interrupted="attempt_closed")
             if reviewing:
@@ -1259,7 +1248,7 @@ class Exam:
         if self.phase == "exam":
             self.save_attempt(row)
             if not reviewing:
-                self.terminal_frame, self.limit_ref, _, _ = await self.capture_frame(state="closed")
+                self.terminal_frame, self.limit_ref = await self.capture_frame(state="closed")
             if declaration is not None:
                 declaration = {**declaration, "score": score, "check_success": self.feedback["success"]}
             self.declaration, self.declaration_source = declaration, source
@@ -1311,7 +1300,7 @@ class Exam:
                               frames=self.recorded_frames, error=str(exc))
             self.recorded_frames = 0
 
-    async def recover_practice(self, failure):
+    async def recover_playground(self, failure):
         """Continue the same policy and budget in a new process, never replay a move."""
         self.remember_score(self.feedback)
         if self.peak is None:
@@ -1336,10 +1325,10 @@ class Exam:
             self.journal.emit("runtime.rebuilt", env=self.env, generation=self.generation,
                               seed=self.seed, used=self.used)
             if self.actions:
-                observation, ref, _, _ = await self.capture_frame()
+                observation, ref = await self.capture_frame()
                 while self.actions:
                     action = self.actions.popleft()
-                    self.resolve_action(action, observation, ref, {}, [], interrupted="auto_reset")
+                    self.resolve_action(action, observation, ref, interrupted="auto_reset")
             if submission:
                 self.resolve_submission(submission, row)
         except BaseException:
@@ -1350,11 +1339,9 @@ class Exam:
         if self.used >= self.limit:
             await self.limit_reached("step_limit")
 
-    async def step(self, args, *, key, velocity=False):
+    async def step(self, args, *, key):
         """Queue one action under the frame lock, then await its own receipt."""
         async with self.lock:
-            if velocity and not self.navigation_available("navigation.velocity"):
-                raise PermissionError("Navigation control is unavailable in this session")
             if "action" not in self.config["tools"]:
                 raise RequestRejected("TOOL_UNAVAILABLE", "Tool is not published")
             if (
@@ -1365,7 +1352,7 @@ class Exam:
                 observation = self.terminal_frame
                 return {
                     "interrupted": self.reason,
-                    **({"seed": self.seed} if self.phase == "practice" else {}),
+                    **({"seed": self.seed} if self.phase == "playground" else {}),
                     "request_id": key,
                     "requested_steps": requested_steps(args),
                     "admitted_steps": 0,
@@ -1377,13 +1364,13 @@ class Exam:
                     "budget_before": self.budget,
                     "budget_after": self.budget,
                     "observation_ref": self.limit_ref,
-                    "observation": observation,
                 }, []
             if self.state != "running":
                 raise self._closed_request("Scene is read-only")
-            self._observation_locked = True
             args = dict(args)
-            read_keys = self.authorize(args.pop("read_keys")) if "read_keys" in args else []
+            capture_ref = args.pop("capture_ref", True)
+            if type(capture_ref) is not bool:
+                raise ValueError("capture_ref must be boolean")
             decision = {}
             if "decision_basis" in args:
                 basis = args.pop("decision_basis")
@@ -1399,7 +1386,7 @@ class Exam:
                 decision = {"decision_ref": basis["ref"], "decision_frame": observed["frame"],
                             "decision_source": basis["source"]}
             stream = ActionStream.parse(
-                velocity_action(args) if velocity else args,
+                args,
                 joints=self.feedback.get("joint_count"),
                 mobile=self.feedback.get("mobile_base", False),
                 action_types=self.feedback.get("action_types"),
@@ -1407,8 +1394,11 @@ class Exam:
             )
             future = asyncio.get_running_loop().create_future()
             self.actions.append({
-                "id": key, "stream": stream, "decision": decision, "executed": 0, "read_keys": read_keys,
-                "trace_decode": self.journal.full_trace, "future": future, "velocity_receipt": velocity,
+                "id": key, "stream": stream, "decision": decision, "executed": 0, "capture_ref": capture_ref,
+                "trace_decode": self.journal.full_trace, "future": future, "velocity_receipt": (
+                    "chassis" in stream.groups and stream.groups["chassis"][2] == "twist"
+                    and "chassis" in (self.effective_observation_spec or {}).get("fields", ())
+                ),
             })
             if len(self.actions) == 1:
                 self.admit_next_action()
@@ -1444,16 +1434,6 @@ class Exam:
                     if isinstance(item, asyncio.Future)
                     else item
                 )
-                if media is None:
-                    action = reply.get("result", reply)
-                    items = action["observation"]["items"]
-                    keys = sorted(
-                        (name for name, item in items.items() if "index" in item),
-                        key=lambda name: items[name]["index"],
-                    )
-                    _, _, media = await asyncio.to_thread(
-                        self.journal.read_fields, self.env, action["observation_ref"], keys
-                    )
             self.journal.emit(
                 "tool.replay",
                 env=self.env,
@@ -1513,9 +1493,9 @@ class Exam:
                     options["key"] = key
                 value, media = await handler(args, **options)
                 reply = {"id": key, "result": value}
-                if tool in ACTION_TOOLS and value.get("error"):
+                if tool == "action" and value.get("error"):
                     reply = {"id": key, **value}
-                elif tool in (*ACTION_TOOLS, "model.coding") and value.get("interrupted") and not value.get("auto_reset"):
+                elif tool in ("action", "model.coding") and value.get("interrupted") and not value.get("auto_reset"):
                     reason = value["interrupted"]
                     if reason == "step_limit":
                         code, message = "STEP_LIMIT", self.limit_message
@@ -1530,7 +1510,7 @@ class Exam:
                 elif tool in ("action", "robot.plan_ee") and value.get("ik_failed_arms"):
                     reply = {"id": key, **value, "code": "PLAN_FAILED",
                              "error": f"EE planning failed for {', '.join(value['ik_failed_arms'])}"}
-                elif tool in ACTION_TOOLS and value.get("rejected"):
+                elif tool == "action" and value.get("rejected"):
                     reply = {"id": key, **value, "code": "ACTION_REJECTED", "error": value["rejected"]}
             except RequestRejected as exc:
                 reply, media = {"id": key, "error": str(exc), "code": exc.code}, []
@@ -1538,7 +1518,7 @@ class Exam:
                 # Let the driver handle the whole shared world exactly once.
                 self.observation_error = exc
                 await self.fault_handled.wait()
-                if self.state == "running" and tool in ("observe", "observation.read") and not args.get("ref"):
+                if self.state == "running" and tool == "read" and not args.get("ref"):
                     value, media = await handler(args, **options)
                     reply = {"id": key, "result": value}
                 elif self.state == "running":
@@ -1548,6 +1528,8 @@ class Exam:
                     reply, media = {"id": key, "error": "Simulation failed", "code": "SCENE_CLOSED"}, []
             except PermissionError as exc:
                 reply, media = {"id": key, "error": str(exc), "code": "PERMISSION_DENIED"}, []
+                if isinstance(exc, ObservationPermissionError):
+                    reply["denied_keys"] = exc.denied_keys
             except ObservationFieldUnavailable as exc:
                 reply, media = {"id": key, "error": str(exc), "code": "FIELD_UNAVAILABLE"}, []
             except ObservationFrameExpired as exc:
@@ -1560,16 +1542,25 @@ class Exam:
                 reply.setdefault("session_state", self.state)
                 reply.setdefault("session_reason", self.reason)
                 reply.setdefault("request_id", key)
-                if tool in ACTION_TOOLS and "executed_steps" not in reply:
+                if reply.get("code") in ("STEP_LIMIT", "WALL_LIMIT"):
+                    # The action receipt can be sent while the driver still holds the
+                    # frame lock, immediately before limit_reached opens review.
+                    seconds = self.config["finalize_seconds"] if self.finalizes_at(reply["code"].lower()) else 0
+                    if self.deadline is not None and (self.phase == "exam" or self.state == "finalizing"):
+                        seconds = min(seconds, max(0, self.deadline - self.clock()))
+                    reply.setdefault("budget_after", self.budget)
+                    reply.setdefault("observation_ref", self.limit_ref)
+                    reply["remaining_seconds"] = seconds if self.state != "closed" else 0
+                if tool == "action" and "executed_steps" not in reply:
                     reply.update(execution_state="not_executed", admitted_steps=0, executed_steps=0,
                                  budget_before=self.budget, budget_after=self.budget)
-            elif tool in ACTION_TOOLS:
+            elif tool == "action":
                 value.setdefault("source", "host")
                 value.setdefault("request_id", key)
                 value.setdefault("session_state", self.state)
                 value.setdefault("session_reason", self.reason)
             detail = reply.get("result", reply)
-            action = detail if tool in ("action", "navigation.velocity") and isinstance(detail, dict) else {}
+            action = detail if tool == "action" and isinstance(detail, dict) else {}
             fields = (
                 "requested_steps",
                 "admitted_steps",
@@ -1609,12 +1600,7 @@ class Exam:
                 **{name: action[name] for name in fields if name in action},
             )
             result = reply, media
-            saved = result
-            if tool in ("observe", "observation.read"):
-                saved = None
-            elif "observation_ref" in action and media:
-                saved = (reply, None)  # Camera bytes remain available on disk.
-            self.receipts[key] = identity, saved
+            self.receipts[key] = identity, None if tool == "read" else result
             future.set_result(result)
             return result
         except BaseException as exc:
@@ -1672,6 +1658,10 @@ class Exam:
         self.writer = writer
         self.connection_task = asyncio.current_task()
 
+        def session():
+            return {"phase": self.phase, "robot": self.public_robot,
+                    "policy_available_keys": sorted(self.policy_available_keys)}
+
         async def handle(msg, media, json_decode_s):
             try:
                 reply, images = await self.request(
@@ -1694,6 +1684,8 @@ class Exam:
                 self.fail("infrastructure", str(exc) or type(exc).__name__)
                 return
             try:
+                if msg.get("tool") in ("reset", "done", "give_up") and self.phase == "playground":
+                    reply = {**reply, "session": session()}
                 await send(writer, reply, images)
             except ConnectionError:
                 return  # The socket reader or process watcher owns policy exits.
@@ -1717,9 +1709,8 @@ class Exam:
                     )
                     self.connected.set()
                     return
+            await send(writer, {"session": session()})
             self.connected.set()
-            if self.state == "finalizing":
-                self.notify_limit("finalizing")
             while True:
                 msg, media, json_decode_s = await receive(reader, timed=True)
                 if (
@@ -1829,7 +1820,6 @@ class Exam:
             "policy_events": self.policy_events,
             "policy_model_attempts": list(self.external.records.values()),
             "observation_spec": self.effective_observation_spec,
-            "observation_negotiated": self.observation_negotiated,
         }
 
     def episode_row(self):

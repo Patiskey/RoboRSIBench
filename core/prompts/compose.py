@@ -3,6 +3,7 @@
 import json
 import re
 from pathlib import Path
+from string import Formatter
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 ROOT = PLUGIN_ROOT / "config/prompts"
@@ -15,35 +16,38 @@ def _text(name, **fields):
 
 def _protocol(obs, config):
     phase = obs["phase"]
-    practice = phase == "practice"
-    if phase not in ("practice", "exam"):
+    playground = phase == "playground"
+    if phase not in ("playground", "exam"):
         raise ValueError(f"Unknown phase: {phase}")
     limits = [config.get("wall_seconds")]
-    if not practice:
+    if not playground:
         limits.append(config.get("exam_wall_seconds"))
     wall = min((limit for limit in limits if limit and limit > 0), default=None)
     common = _text(
         "platform/protocol/common.md",
-        phase="Playground" if practice else "Exam",
+        phase="Playground" if playground else "Exam",
         limit=obs["step_budget"]["limit"],
-        scope="across all attempts on this task" if practice else "for this seed",
+        scope="across all attempts on this task" if playground else "for this seed",
         wall=(f"The wall time limit is {wall} seconds, including inference and tool execution."
               if wall else "No task wall limit is configured. Individual calls can still time out."),
     )
     fields = {"finalize_seconds": config["finalize_seconds"]}
     tools = config.get("tools", ("done", "give_up", "reset", "finish"))
-    if practice:
+    if playground:
         fields["abandon"] = (
             " Use `give_up` when abandoning the attempt." if "give_up" in tools else ""
         )
         fields["seed_rule"] = (
             "Set `seed_mode` to `same` to retry this seed or `random` to draw a different seed."
-            if len(set(config["practice_seeds"])) > 1 else
+            if len(set(config["playground_seeds"])) > 1 else
             "Set `seed_mode` to `same` to retry this seed."
         )
     else:
         fields["abandon"] = ", or `give_up` to abandon the seed" if "give_up" in tools else ""
-    return common + "\n\n" + _text(f"platform/protocol/{phase}.md", **fields)
+    parts = [common, _text(f"platform/protocol/{phase}.md", **fields)]
+    if playground:
+        parts.append(_text("platform/protocol/finalize.md", **fields))
+    return "\n\n".join(parts)
 
 
 def _embodiments(obs, grant, embodiment):
@@ -61,7 +65,11 @@ def _embodiments(obs, grant, embodiment):
             f"robot/{name}": {k: robot[k] for k in ("joint_names", "embodiment") if k in robot}
             for name, robot in obs["other_robots"].items()
         })
-        notes.append("Each auxiliary robot retains its joint targets while another robot is controlled.")
+        notes.append(
+            "Use joint for the main robot and the advertised <robot_name>/joint for each auxiliary robot. "
+            "One action can target several robots together. Use each robot's own joint order and mask. "
+            "Omitted joints retain their previous targets. One shared control frame costs one step."
+        )
     # Explicit embodiment is retained for old offline preview inputs only.
     guides = {
         "aloha_agilex": "aloha", "aloha-agilex": "aloha", "aloha-agilex-mobile": "aloha",
@@ -145,7 +153,7 @@ def _sensors(obs, grant, task_keys):
 
 
 def compose_platform(*, config, task, info, observation, grant, task_keys=(), embodiment=None):
-    """Compose documents for the current attempt. Use task.info for the scene, unadorned instruction and paths."""
+    """Compose documents for the current attempt. Use workspace task metadata for the scene, unadorned instruction and paths."""
     scene = info.get("scene")
     if scene is not None and scene not in SCENES:
         raise ValueError(f"Unknown runtime scene: {scene}")
@@ -158,7 +166,7 @@ def compose_platform(*, config, task, info, observation, grant, task_keys=(), em
     instruction = info["instruction"]
     paths = []
     for path in dict.fromkeys(info.get("resources", [])):
-        # Keep machine-readable task.info paths relative. Qualify references in
+        # Keep machine-readable resource paths relative. Qualify references in
         # the document even when the task has already embedded them in prose.
         match = r"(?<![\w/])(?:<workspace>/|\./)?" + re.escape(path) + r"(?![\w-]|\.\w)"
         instruction, count = re.subn(match, lambda _: f"<workspace>/{path}", instruction)
@@ -176,87 +184,93 @@ def compose_platform(*, config, task, info, observation, grant, task_keys=(), em
     }
 
 
+REPO_ROOT = PLUGIN_ROOT.parents[1]
+_TEMPLATE_FIELDS = {"protocol", "instruction", "environments", "embodiments", "sensors",
+                    "task_name", "phase", "max_steps", "finalize_seconds"}
+
+
+def _read_repo_text(name):
+    if not isinstance(name, str) or not name.strip() or Path(name).is_absolute():
+        raise ValueError(f"Expected a repository-relative prompt_template path, got {name!r}")
+    # Resolve bundled prompts in an installed package as well as a source tree.
+    prefix = "plugin/RoboRSIBench/config/prompts/"
+    if name.startswith(prefix):
+        path = (ROOT / name[len(prefix):]).resolve()
+        if not path.is_relative_to(ROOT):
+            raise ValueError(f"Expected a bundled prompt inside {ROOT}")
+    else:
+        path = (REPO_ROOT / name).resolve()
+    if not path.is_relative_to(REPO_ROOT) or not path.is_file():
+        raise ValueError(f"Expected a prompt file inside the repository: {name}")
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"Empty prompt file: {name}")
+    return text
+
+
+def load_prompt_template(name):
+    """Freeze the selected template and optional role instructions in the run plan."""
+    import yaml
+
+    template = yaml.safe_load(_read_repo_text(name))
+    if not isinstance(template, dict) or set(template) - {"system", "task", "phase_instructions"}:
+        raise ValueError(f"{name}: expected system, task and optional phase_instructions")
+    for key in ("system", "task"):
+        text = template.get(key)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"{name}: expected non-empty {key} template")
+        for _, field, spec, conversion in Formatter().parse(text):
+            if field is not None and (field not in _TEMPLATE_FIELDS or spec or conversion):
+                raise ValueError(f"{name}: invalid {key} placeholder {field!r}")
+    files = template.get("phase_instructions", {})
+    if not isinstance(files, dict) or set(files) - {"playground", "exam"}:
+        raise ValueError(f"{name}: phase_instructions accepts playground and exam paths")
+    template["phase_instructions"] = {phase: _read_repo_text(path) for phase, path in files.items()}
+    return template
+
+
 def compose_prompts(config, phase, instruction, *, task=None, platform=None):
-    """Combine platform documents with the selected policy and phase instructions."""
-    template = config["prompts"]
-    scope = "task" if phase == "practice" else "seed"
-    docs = config.get("prompt_documents", {})
-    spec = config["tasks"].get(task, {})
-    scene_files = dict.fromkeys(
-        [*template.get("scene_files", []), *spec.get("scene_files", [])]
-    )
-    protocol_files = dict.fromkeys(template.get(f"{phase}_files", []))
-    rules = template[f"{phase}_rules"].replace(
-        "{finalize_seconds}", str(config["finalize_seconds"])
-    )
-    experience_dirs = {}
-    if phase == "practice" and task is not None and config.get("compose_experience"):
-        # Retain the workspace metadata expected by archived composed policies.
-        from ..workspace.resources import task_directory
+    """Render the same document-based template in hosted and embedded sessions."""
+    if phase not in ("playground", "exam"):
+        raise ValueError(f"Unknown phase: {phase}")
+    template = config["_prompt_template"]
+    limit = config[f"{phase}_steps"]
+    task_name = task or "current task"
+    if platform is None:
+        platform = compose_platform(
+            config=config, task=task_name, info={"instruction": instruction},
+            observation={"phase": phase, "step_budget": {"limit": limit}},
+            grant={"fields": [], "cameras": {}},
+        )
+    fields = {key.removesuffix(".md"): value for key, value in platform.items()}
+    fields.update(task_name=task_name, phase=phase, max_steps=limit, finalize_seconds=config["finalize_seconds"])
+    role = template["phase_instructions"].get(phase)
+    if role:
+        # Role files may contain literal JSON and code. Expand only these three tokens.
+        values = {**fields, "task_instruction": "See @<workspace>/prompts/instruction.md"}
+        role = re.sub(r"\{(task_name|task_instruction|max_steps)\}", lambda m: str(values[m[1]]), role)
+        fields["protocol"] += "\n\n" + role
 
-        scope_name = task_directory(task).name
-        experience_dirs = {name: f"{name}/{scope_name}" for name in ("skills", "lessons")}
-    phase_text = "\n\n".join(docs[name] for name in protocol_files)
-    render_fields = template.get("render_phase_fields", False)
-    if render_fields or platform is not None:
-        fields = {
-            "task_name": task or "current task",
-            "task_instruction": "See @<workspace>/prompts/instruction.md" if platform is not None else instruction,
-            "max_steps": config[f"{phase}_steps"],
-        }
-        if phase == "practice":
-            phase_text = phase_text.replace("6000 步", "{max_steps} 步")
-        phase_text = re.sub(r"\{(task_name|task_instruction|max_steps)\}",
-                            lambda match: str(fields[match[1]]), phase_text)
-    if platform is not None:
-        # Keep role and tool instructions outside the five platform files.
-        protocol = "\n\n".join(filter(None, [platform["protocol.md"], phase_text]))
-        task_parts = [platform[name] for name in (
-            "instruction.md", "environments.md", "embodiments.md", "sensors.md",
-        )]
-        # Platform documents supersede the bundled robot guides. Preserve
-        # operator-supplied extensions for the selected task only.
-        task_parts.extend(docs[name] for name in scene_files
-                          if Path(name).parent != PLUGIN_ROOT / "config/guides"
-                          and not (Path(name).is_relative_to(PLUGIN_ROOT / "policy")
-                                   and Path(name).name == "supermarket_robot.md"))
-        return {
-            "task_name": task,
-            "task_includes_instruction": True,
-            "system": template["system"] + "\n\n" + protocol,
-            "protocol": protocol,
-            "task": "\n\n".join(task_parts),
-            **({"experience_dirs": experience_dirs} if experience_dirs else {}),
-            **({"finalize": template["finalize"]} if phase == "practice" else {}),
-        }
-    task_text = template["task"].format(
-        mode=template[phase],
-        instruction=instruction,
-        limit=config[f"{phase}_steps"],
-        scope=scope,
-        rules=rules,
-        finalize_seconds=config["finalize_seconds"],
-    )
-    return {
-        "system": "\n\n".join(
-            [template["system"], *([phase_text] if protocol_files else [])]
-        ),
-        **({"task_name": task} if task is not None else {}),
-        **({"experience_dirs": experience_dirs} if experience_dirs else {}),
-        **({"protocol": phase_text} if render_fields else {}),
-        **({"finalize": template["finalize"]} if phase == "practice" else {}),
-        "task": "\n\n".join([task_text, *(docs[name] for name in scene_files)]),
+    result = {
+        "task_name": task_name,
+        "system": template["system"].format_map(fields),
+        "protocol": fields["protocol"],
+        "task": template["task"].format_map(fields),
     }
+    result["task_includes_instruction"] = platform["instruction.md"] in result["task"]
+    if phase == "playground":
+        result["finalize"] = _text("platform/protocol/finalize.md", finalize_seconds=config["finalize_seconds"])
+        if task is not None and config.get("compose_experience"):
+            from ..workspace.resources import task_directory
+            result["experience_dirs"] = {k: f"{k}/{task_directory(task).name}" for k in ("skills", "lessons")}
+    return result
 
 
-def preview(data, agent):
+
+def preview(data):
     """A Markdown review copy. Deliver instruction.md in the user channel in production."""
     parts = compose_platform(**data)
     sections = [f"**{name}**\n\n{text}" for name, text in parts.items()]
-    if agent:
-        if agent not in {p.stem for p in (ROOT / "agent").glob("*.md")}:
-            raise ValueError(f"Unknown agent: {agent}")
-        sections.insert(-1, f"**agent/{agent}.md**\n\n" + _text(f"agent/{agent}.md"))
     return "\n\n---\n\n".join(sections)
 
 
@@ -265,6 +279,5 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Preview RoboRSIBench prompts using public inputs.")
     parser.add_argument("input", type=Path)
-    parser.add_argument("--agent", choices=sorted(p.stem for p in (ROOT / "agent").glob("*.md")))
     args = parser.parse_args()
-    print(preview(json.loads(args.input.read_text(encoding="utf-8")), args.agent))
+    print(preview(json.loads(args.input.read_text(encoding="utf-8"))))

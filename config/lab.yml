@@ -1,9 +1,4 @@
-# Independent scene tasks. Add parents in a campaign YAML to evaluate transfer.
-defaults: [exam_base.yml, base_policy.yml, _self_]
-
-
-prompts:
-  scene_files: [guides/lab_native.md]
+defaults: [base.yml, _self_]
 
 tasks:
   A1: {id: lab.A_pick_designated_tube, parents: []}
@@ -11,8 +6,8 @@ tasks:
   A3: {id: lab.A_single_aspiration, parents: []}
   A4: {id: lab.A_close_thermal_cycler, parents: []}
   A5: {id: lab.A_set_thermal_mixer, parents: []}
-  B1: {id: lab.B_rearrange_tubes, parents: []}
-  B2: {id: lab.B_sample_tubes, parents: []}
-  B3: {id: lab.B_load_balanced_centrifuge, parents: []}
-  C1: {id: lab.C_process_and_balance, parents: []}
-  C2: {id: lab.C_transfer_cycler_to_centrifuge, parents: []}
+  B1: {id: lab.B_rearrange_tubes, parents: [A1]}
+  B2: {id: lab.B_sample_tubes, parents: [A1, A2, A3]}
+  B3: {id: lab.B_load_balanced_centrifuge, parents: [A4, A5]}
+  C1: {id: lab.C_process_and_balance, parents: [B1, B2, B3]}
+  C2: {id: lab.C_transfer_cycler_to_centrifuge, parents: [B2, B3]}

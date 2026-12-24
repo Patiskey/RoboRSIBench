@@ -1,0 +1,31 @@
+# Shared RoboRSIBench defaults for all benchmark scenes.
+environment:
+  runtime:
+    runtime_manager:
+      device_capacity: 1
+
+playground:
+  steps_limit: 6000
+  coding_timeout_s: 18000
+  seeds: [100, 101, 102, 103, 104, 105]
+
+exam:
+  steps_limit: 2000
+  wall_seconds: 18000
+  seeds: [2234, 2235]
+
+finalize_seconds: 300
+wall_seconds: null
+full_trace: false
+recording: {enabled: true}
+gpus: ["0"]
+tools: [action, navigation.map, done, give_up, reset, finish]
+model_env: []
+prompt_template: plugin/RoboRSIBench/config/prompts/templates/base.yml
+
+policy:
+  observation:
+    sensors:
+      "*_camera": [rgb, depth, calibration]
+      scanner: [result]
+      navigation: [map]

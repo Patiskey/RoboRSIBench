@@ -600,6 +600,10 @@ class CodexGateway:
                             "LANG": "C.UTF-8",
                             "NO_PROXY": "localhost,127.0.0.1",
                         }
+                        env["ROBORSIBENCH_WORKSPACE"] = str(root)
+                        code = root.parent / "code"
+                        if root.name == "workspace" and code.is_symlink():
+                            env["ROBORSIBENCH_CODE_DIR"] = str(code.resolve(strict=True))
                         run_directory = cwd
                     else:
                         port = urlsplit(scope.base_url).port
@@ -631,6 +635,7 @@ class CodexGateway:
                     )
                     output = ""
                     ready = no_sandbox
+                    turn_completed = False
                     failure_kind = None
                     stdout_tail = bytearray()
                     stderr_tail = bytearray()
@@ -639,7 +644,7 @@ class CodexGateway:
                         return data.decode(errors="replace").replace(scope.base_url, "<meter>")[-4000:]
 
                     async def read_events():
-                        nonlocal ready, output, failure_kind
+                        nonlocal ready, output, failure_kind, turn_completed
                         if not no_sandbox:
                             ready = await process.stdout.readline() == b"ROBORSIBENCH_CODER_READY\n"
                         async for line in process.stdout:
@@ -652,7 +657,13 @@ class CodexGateway:
                             if not isinstance(event, dict):
                                 continue
                             stage, item = event.get("type"), event.get("item")
+                            if stage == "turn.started":
+                                turn_completed = False
+                                output = ""
+                            if stage == "turn.completed":
+                                turn_completed = bool(output)
                             if stage == "turn.failed":
+                                turn_completed = False
                                 error = event.get("error")
                                 message = error.get("message") if isinstance(error, dict) else None
                                 if isinstance(message, str):
@@ -702,6 +713,17 @@ class CodexGateway:
                             await asyncio.gather(*tasks)
                             await process.wait()
                     except TimeoutError:
+                        # The CLI can linger after emitting its terminal event.
+                        # A message or a completed HTTP response alone is insufficient.
+                        if ready and turn_completed and process.returncode in (None, 0):
+                            outcome = "completed"
+                            return {
+                                "returncode": process.returncode,
+                                "timed_out": False,
+                                "output": output,
+                                "stdout": diagnostic_tail(stdout_tail),
+                                "stderr": diagnostic_tail(stderr_tail),
+                            }
                         outcome = "timed_out"
                         return {
                             "returncode": None,

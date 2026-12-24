@@ -67,7 +67,13 @@ def coding_command(command, *, worktree, cwd, private, home, port, writable, ext
             path = worktree / name
             if not path.is_symlink() or path.readlink() != Path("../inputs/current") / name:
                 raise ValueError(f"Platform input link changed: {name}")
-        args += ["--ro-bind", str(inputs), "/inputs"]
+        args += ["--ro-bind", str(inputs), "/inputs", "--setenv", "ROBORSIBENCH_WORKSPACE", "/workspace"]
+        # The host creates this sibling link to the verified policy revision.
+        # Keep it outside the writable tree and never accept a path from a model request.
+        code = worktree.parent / "code"
+        if code.is_symlink():
+            args += ["--ro-bind", str(code.resolve(strict=True)), "/code",
+                     "--setenv", "ROBORSIBENCH_CODE_DIR", "/code"]
     for name in readonly_paths:
         if not isinstance(name, str) or Path(name).parts != (name,) or name == "..":
             raise ValueError("Expected a top-level read-only workspace path")

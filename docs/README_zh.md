@@ -15,10 +15,12 @@
 下面的命令都在 **RoboEvolve 主仓根目录**的同一个 Bash 终端执行。主仓通过子模块固定配套的评测版本。如果你先单独下载了评测仓，请切换到主仓，使用下列命令安装配套版本。
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init -- plugin/RoboRSIBench
 python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
+
+使用 [ASPIRE](policy_zh.md#接入-aspire) 时单独检出 NVlabs 上游，按教程手动启动推理服务。
 
 ## 2. 选择任务并预览计划
 
@@ -42,7 +44,7 @@ bench=plugin/RoboRSIBench
 roborsibench plan --config "$bench/config/supermarket.yml" --target C2 --include-task-graph
 ```
 
-在 `task_graph` 中查看任务 ID 和前置关系，在 `nodes` 中查看实际执行顺序。超市 C2 会安排前置练习，厨房和实验室配置则将各个任务独立调度。需要一次选择多个任务时，可以重复指定 `--target`。 以上为单场景基础配置。`--protocol transfer` 对三个场景均应用前置关系。
+三个场景各自定义完整任务图。`--protocol transfer` 沿依赖图练习，Direct 和 Zero-shot 独立调度每题。可重复传入 `--target`。在 `nodes` 中核对顺序。
 
 如果想了解策略会看到哪些指令，可以先在本地预览一份示例提示。
 
@@ -70,7 +72,7 @@ cat "$trial/check/preflight.json"
 
 **Codex 必须通过评测宿主调用。** 使用 Codex 的策略须通过 `model.call` 请求推理，或通过 `model.open` 和 `model.coding` 使用编程会话。直接从策略或外部服务启动 Codex、直连其上游接口，都会绕过宿主的 token 计量，评测器无法核算这部分消耗。
 
-默认配置启用 LeRobot 录制。预检会跳过录制，所以在第一次实际评测前，请按[录制环境说明](policy_zh.md#4-正式运行与排错)安装独立依赖。
+默认配置启用 LeRobot 录制。预检会跳过录制，所以在第一次实际评测前，请按[录制环境说明](policy_zh.md#录制环境与启动命令)安装独立依赖。
 
 **调用模型可能产生费用。** 自带策略使用主机上已登录的 Codex CLI。请先检查模型权限和预算。默认策略沙箱需要 Linux Landlock 支持。请把凭据保存在策略目录之外。
 
@@ -102,3 +104,5 @@ roborsibench resume --output "$trial/evaluation" --runtime-launcher "$launcher"
 ```
 
 [Apache 2.0 许可](../LICENSE) · [导航组件署名](../core/navigation/LICENSE-RobotAgentBench.txt)
+
+[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [NOTICE](../NOTICE) · [LICENSE](../LICENSE-ASPIRE.txt)

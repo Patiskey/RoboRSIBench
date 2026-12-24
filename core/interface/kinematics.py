@@ -73,15 +73,15 @@ def _effective_limits(observation, robot, chain, env=0):
     return lower, upper
 
 
-def describe_arm(observation, args):
-    desc = observation.metadata["robots"][args["robot"]]
+def describe_arm(observation, robot, arm, env):
+    desc = observation.metadata["robots"][robot]
     try:
-        chain, gripper = _arm_model(desc, args["arm"])
+        chain, gripper = _arm_model(desc, arm)
     except (KeyError, OSError, ValueError) as exc:
         return {
             "error": f"Unable to read this arm's kinematic model ({type(exc).__name__})"
         }
-    lower, upper = _effective_limits(observation, args["robot"], chain, env=0)
+    lower, upper = _effective_limits(observation, robot, chain, env=env)
     return {
         "joint_names": chain.joint_names,
         "segments": [
@@ -106,6 +106,7 @@ def ee_joint_frame(obs, args):
     desc = obs.metadata["robots"][robot]
     names = desc["joint_names"]
     values, mask, failed = measured.copy(), [False] * len(names), []
+    seeds = args.get("seed_joints") or {}
     for side, row in targets.items():
         try:
             chain, gripper = _arm_model(desc, side)
@@ -123,7 +124,8 @@ def ee_joint_frame(obs, args):
         target[:3, 3] = to_base.apply(np.subtract(row[:3], base[:3]))
         target[:3, :3] = (to_base * Rotation.from_quat([*row[4:7], row[3]])).as_matrix()
         try:
-            joints = bounded_chain.solve(target, [measured[i] for i in indices], tolerance=1e-4)
+            seed = seeds[side] if side in seeds else [measured[i] for i in indices]
+            joints = bounded_chain.solve(target, seed, tolerance=1e-4)
         except ValueError:
             failed.append(side)
             continue

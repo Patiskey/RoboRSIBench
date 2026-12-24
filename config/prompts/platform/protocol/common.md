@@ -15,3 +15,7 @@ The working directory is `<workspace>`. Read the five current task documents in 
 ## Evidence
 
 Use only the current public task materials, observations, authorized experience and advertised tools. Simulator internals, hidden poses, evaluator code, expert trajectories and other runs' records are off limits. A successful tool call confirms execution only. During an attempt you receive no task score or success signal. Reaching the goal does not automatically end the attempt.
+
+## Model usage
+
+Route every Codex request through the host model API for token accounting. Report each external inference attempt through the model request API.

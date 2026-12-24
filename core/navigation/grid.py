@@ -58,6 +58,11 @@ class ExploredGrid:
         colors[self.known] = (244, 241, 232)
         colors[self.known & self.blocked] = (226, 220, 204)
         colors[self.known & self.occupied] = (52, 56, 66)
+        # Publish the same explored cells before grid lines and icons obscure them.
+        cells = np.full(self.known.shape, b"?", dtype="S1")
+        cells[self.known] = b"."
+        cells[self.known & self.blocked] = b"+"
+        cells[self.known & self.occupied] = b"#"
         scale = 3
         image = Image.fromarray(colors[::-1]).resize(
             (self.width * scale, self.height * scale), Image.Resampling.NEAREST
@@ -97,6 +102,7 @@ class ExploredGrid:
                 pixels_per_cell=scale,
                 shape=list(self.known.shape),
                 known_cells=int(self.known.sum()),
+                cells=[row.tobytes().decode("ascii") for row in cells],
                 base_pose=pose,
                 footprint_radius_m=self.radius,
                 axes="env +x right, +y up; origin at lower left",

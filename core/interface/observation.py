@@ -47,7 +47,7 @@ OBSERVATION_FIELD_KEYS: dict[str, tuple[str, ...]] = {
     "qvel": ("qvel",),
     "arms": ("robot", "pose_format"),
     "chassis": ("chassis",),
-    "kinematics": ("kinematics_available",),
+    "kinematics": ("kinematics_available", "models"),
 }
 
 INCLUDE_KEYS = frozenset({"images", "step_budget"})
@@ -157,24 +157,29 @@ def normalize_observation_spec(
 CALIBRATION_FIELDS = frozenset({"intrinsic_matrices", "pos_w", "quat_w_world"})
 
 
-def observation_limit(raw):
-    """Validate policy field permissions. Sensor names come from the task."""
-    if not isinstance(raw, dict) or set(raw) - {"fields", "sensors"}:
-        raise ValueError("policy.observation accepts fields and sensors")
-    sensors = raw.get("sensors", {})
-    if not isinstance(sensors, dict):
-        raise ValueError("policy.observation.sensors must map sensor patterns to key lists")
+def _entity_rules(raw, group):
+    if not isinstance(raw, dict):
+        raise ValueError(f"policy.observation.{group} must map names to key lists")
     rules = {}
-    for pattern, keys in sensors.items():
+    for pattern, keys in raw.items():
         if not isinstance(pattern, str) or not re.fullmatch(r"[\w.*?-]+", pattern):
-            raise ValueError(f"Invalid sensor name pattern: {pattern!r}")
+            raise ValueError(f"Invalid {group} name pattern: {pattern!r}")
         if not isinstance(keys, list) or any(
             not isinstance(key, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", key)
             for key in keys
         ):
-            raise ValueError(f"Expected exact sensor keys for {pattern!r}")
+            raise ValueError(f"Expected exact keys for {group} pattern {pattern!r}")
         rules[pattern] = list(dict.fromkeys(keys))
-    result = {"sensors": rules}
+    return rules
+
+
+def observation_limit(raw):
+    """Validate field permissions. Only task-declared entities can match."""
+    if not isinstance(raw, dict) or set(raw) - {"fields", "sensors", "actors"}:
+        raise ValueError("policy.observation accepts fields, sensors and actors")
+    result = {"sensors": _entity_rules(raw.get("sensors", {}), "sensors")}
+    if "actors" in raw:
+        result["actors"] = _entity_rules(raw["actors"], "actors")
     if "fields" in raw:
         result["fields"] = _normalize_fields(raw["fields"])
     return result
@@ -184,6 +189,13 @@ def policy_permissions(config):
     if "allowed_observation" in config:
         raise ValueError("Move sensor permissions to policy.observation.sensors")
     return (config.get("policy") or {}).get("observation", {})
+
+
+def requested_keys(rules, name):
+    """An exact override (including []) wins. Otherwise combine matching globs."""
+    if name in rules:
+        return set(rules[name])
+    return {key for pattern, keys in rules.items() if fnmatchcase(name, pattern) for key in keys}
 
 
 def restrict_access(access, permissions):
@@ -196,10 +208,7 @@ def restrict_access(access, permissions):
     names.update(k.split("/", 2)[1] for k in access["keys"] if k.startswith("sensor/"))
     allowed = {}
     for name in names:
-        # An exact override (including []) wins. Otherwise combine matching globs.
-        keys = set(rules[name]) if name in rules else {
-            key for pattern, keys in rules.items() if fnmatchcase(name, pattern) for key in keys
-        }
+        keys = requested_keys(rules, name)
         if "calibration" in keys and name in public["cameras"]:
             keys.update(CALIBRATION_FIELDS)
         allowed[name] = keys
@@ -215,6 +224,8 @@ def restrict_access(access, permissions):
 
     def permitted(path):
         kind, name, *rest = path.split("/", 2)
+        if kind == "actor":
+            return bool(rest) and rest[0] in requested_keys(limit.get("actors", {}), name)
         if kind == "sensor":
             return bool(rest) and rest[0] in allowed[name]
         if kind == "view":
@@ -225,11 +236,40 @@ def restrict_access(access, permissions):
             field = rest[0].partition("/")[0]
             if field == "embodiment":
                 return "description" in fields and (name == public["robot"] or "qpos" in fields)
-            return "fields" not in limit or ("arms" if field == "link" else field) in fields
-        return True
+            if field == "link":
+                return "arms" in fields and rest[0].endswith("/pose")
+            if field == "chassis":
+                return "chassis" in fields and rest[0] == "chassis/pose"
+            return rest[0] in {"qpos", "target_qpos", "qvel"} and field in fields
+        return False
 
     return {"keys": [key for key in access["keys"] if permitted(key)],
             "public": {**public, "fields": fields, "cameras": cameras}}
+
+
+def observation_spec_from_keys(keys, robot):
+    """Group published paths for adapters that select fields or camera channels."""
+    keys = set(keys)
+    fields = [name for name in PUBLIC_FIELDS
+              if f"view/{name}" in keys or f"robot/{robot}/{name}" in keys]
+    roles = {"head_camera": "head", "left_camera": "left_wrist", "right_camera": "right_wrist"}
+    cameras = {}
+    for path in sorted(keys):
+        parts = path.split("/")
+        if len(parts) != 3:
+            continue
+        group, name, channel = parts
+        if group == "view" and name == "camera":
+            name, channel = channel, "calibration"
+        elif group != "sensor" or channel not in ("rgb", "depth"):
+            continue
+        cameras.setdefault(name, {"role": roles.get(name, name)})[channel] = True
+    return {"fields": fields, "cameras": cameras}
+
+
+def rollout_fields(api):
+    """Project the current key list on demand, including after a reset."""
+    return observation_spec_from_keys(api.policy_available_keys, api.robot_name)
 
 
 def observation_spec_from_public(public: dict[str, Any]) -> dict[str, Any]:
@@ -365,7 +405,7 @@ def resolve_rollout_request(
     return request_spec, include_images, include_step_budget
 
 
-def rollout_selection(args, allowed, *, robot, practice):
+def rollout_selection(args, allowed, *, robot, playground):
     """Resolve the optional convenience view into an explicit key list."""
     options = dict(args)
     if options.get("fields") is None:
@@ -374,7 +414,7 @@ def rollout_selection(args, allowed, *, robot, practice):
         options["cameras"] = {}
     spec, images, budget = resolve_rollout_request(options, allowed)
     keys = ["exam/" + k for k in ("phase", "frame", "simulation_time_s", "instruction", "tools", "prompts")]
-    if practice:
+    if playground:
         keys.extend(("exam/seed", "exam/generation"))
     if budget:
         keys.append("exam/step_budget")
@@ -406,6 +446,8 @@ def assemble_observation(selection, packet, blobs):
             obs[key[5:]] = item["value"]
         elif key.startswith("view/camera/"):
             obs["camera_info"][key[12:]].update(item["value"])
+        elif key == "view/kinematics":
+            obs["kinematics_available"] = item["value"]["kinematics_available"]
         elif key.startswith("view/"):
             obs.update(item["value"])
         elif key.startswith("sensor/"):
@@ -430,7 +472,7 @@ def filter_observation(
     """Defensively enforce `spec` over an observation dict and its binary media attachments."""
     public_keys = {"frame", "simulation_time_s", "instruction", "attachments", "cameras", "camera_info",
                    "phase", "seed", "step_budget", "tools", "prompts", "observation_ref"}
-    if raw.get("phase") == "practice":
+    if raw.get("phase") == "playground":
         public_keys.add("generation")
     public_keys.update(key for field in OBSERVATION_FIELD_KEYS.values() for key in field)
     filtered = {k: raw[k] for k in public_keys if k in raw}
@@ -439,6 +481,7 @@ def filter_observation(
     for field_name, keys in OBSERVATION_FIELD_KEYS.items():
         if field_name == "kinematics":
             if "kinematics" not in allowed_fields:
+                filtered.pop("models", None)
                 filtered["kinematics_available"] = False
             elif "kinematics_available" in filtered:
                 filtered["kinematics_available"] = bool(filtered["kinematics_available"])
@@ -578,6 +621,14 @@ EXAM_KEYS = frozenset({"phase", "seed", "generation", "step_budget", "tools", "p
                        "instruction", "frame", "simulation_time_s"})
 
 
+class ObservationPermissionError(PermissionError):
+    """All unauthorized paths in request order."""
+
+    def __init__(self, denied_keys: list[str]):
+        self.denied_keys = denied_keys
+        super().__init__("Observation keys not authorized: " + ", ".join(denied_keys))
+
+
 class ObservationFieldUnavailable(ValueError):
     """An authorized field has no value in this observation."""
 
@@ -586,7 +637,13 @@ class ObservationFrameExpired(ValueError):
     """The requested fields can no longer be retrieved from this frame."""
 
 
-def read_selection(keys, available_keys, *, practice):
+def available_read_keys(native, *, playground):
+    """The server owns exam/ metadata, even if a task advertises a conflicting key."""
+    metadata = EXAM_KEYS if playground else EXAM_KEYS - {"seed", "generation"}
+    return frozenset(k for k in native if not k.startswith("exam/")) | {"exam/" + k for k in metadata}
+
+
+def read_selection(keys, available_keys):
     """Authorize the complete request before any field is fetched."""
     if isinstance(keys, str):
         keys = [keys]
@@ -594,14 +651,9 @@ def read_selection(keys, available_keys, *, practice):
         raise ValueError("Expected a key or a nonempty list of observation keys")
     if len(keys) != len(set(keys)):
         raise ValueError("Duplicate observation key")
-    for path in keys:
-        if path.startswith("exam/"):
-            name = path.removeprefix("exam/")
-            if name in EXAM_KEYS and (practice or name not in {"seed", "generation"}):
-                continue
-        elif path in available_keys:
-            continue
-        raise PermissionError(f"Observation key is not authorized: {path}")
+    denied = [path for path in keys if path not in available_keys]
+    if denied:
+        raise ObservationPermissionError(denied)
     return keys
 
 

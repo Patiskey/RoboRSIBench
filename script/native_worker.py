@@ -8,7 +8,6 @@ import traceback
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 from functools import partial
-from fnmatch import fnmatchcase
 from pathlib import Path
 from queue import Queue
 
@@ -95,6 +94,8 @@ def run_program(env, *, task, session, access, inbox, load, preflight, plugins, 
                 types.setdefault(group.name, {})["pose"] = 7
     port = env.tools("exam")
     world_tools = plugins.extension("exam")
+    from ..core.interface.motion import StaticScene, plan_motion
+    scene = StaticScene(task.env_builder.world)
     instructions = []
     preview_keys = ()
     if recording and recording.get("live_preview"):
@@ -139,6 +140,7 @@ def run_program(env, *, task, session, access, inbox, load, preflight, plugins, 
                 if preflight or len(env.env_ids) != 1:
                     raise ValueError("In-place reset requires a live single-lane Session")
                 preview_periods.clear()
+                scene.cache.clear()
                 world_tools.reset_episode()
                 task.execute_reset_session(session)
                 result, = initial_rows()
@@ -181,10 +183,12 @@ def run_program(env, *, task, session, access, inbox, load, preflight, plugins, 
                     )
                 elif tool == "navigation.map":
                     arguments = {"frame": world_tools.frame}
+                elif tool == "exam.plan_motion":
+                    result = plan_motion(plugins, world_tools.observation, scene, row, public["robot"], **arguments)
+                    reply.set_result(result)
+                    continue
                 elif tool == "exam.plan_ee":
                     arguments.update(env=row, robot=public["robot"])
-                elif tool == "exam.kinematics":
-                    arguments["robot"] = public["robot"]
                 elif tool == "datasets.save":
                     metadata = arguments["metadata"]["rows"][0]
                     metadata["instruction"] = task.instruction(row)
@@ -210,12 +214,16 @@ def run_program(env, *, task, session, access, inbox, load, preflight, plugins, 
         except BaseException as exc:
             tool = job.get("tool")
             if not preflight and (job["op"] in ("step", "reset") or tool in (
-                    "exam.read", "exam.observe", "navigation.map", "datasets.save", "exam.plan_ee", "exam.kinematics")):
+                    "exam.read", "exam.observe", "navigation.map", "datasets.save", "exam.plan_ee", "exam.plan_motion")):
                 if diagnosis := physics_failure(exc):
                     traceback.print_exc()
                     faulted.set_result(diagnosis)
                     reply.set_result({"physics_failure": diagnosis})
                     return
+            if tool == "exam.plan_motion" and isinstance(exc, Exception):
+                traceback.print_exc()
+                reply.set_result({"code": "BACKEND_ERROR", "error": "Motion planner failed on the host"})
+                continue
             if tool == "navigation.map" and isinstance(exc, (KeyError, ValueError)):
                 reply.set_result({"error": str(exc)})
                 continue
@@ -261,7 +269,7 @@ def save_preview(row, keys, directory, metadata, values):
     atomic_json(path / "frame.json", {key: metadata[key] for key in ("seed", "episode_id", "frame", "used")})
 
 
-def configure_task(task, scene, *, effective):
+def configure_task(task, scene, *, effective, permissions):
     """Extend the task's component declaration inside the native scene recipe."""
     render = getattr(scene, "render", {})
     if render.get("backend") == "ovrtx" and render.get("pipeline", True):
@@ -276,12 +284,18 @@ def configure_task(task, scene, *, effective):
         if embodiment is not None:
             task.robot_name = embodiment
         architecture()
+        from ..core.interface.observation import requested_keys
+
+        rules = permissions.get("sensors", {})
         for sensor in task.env_builder.sensor_cfgs:
             cfg = sensor.native_cfg
             key = f"sensor/{sensor.name}/depth"
-            if getattr(cfg, "data_types", None) and "depth" not in cfg.data_types and any(
-                fnmatchcase(key, pattern) for pattern in task.policy_available_keys
-            ):
+            channels = getattr(cfg, "data_types", ())
+            public = getattr(sensor.wrapper, "public_fields", None)
+            if (channels and "rgb" in channels and "depth" not in channels
+                    and (public is None or "depth" in public)
+                    and task.resolve_policy_keys([key])
+                    and "depth" in requested_keys(rules, sensor.name)):
                 cfg.data_types = [*cfg.data_types, "depth"]
 
     task.architecture = declare
@@ -345,10 +359,11 @@ def main():
 
                 run = owner.launch_world(
                     cfg,
-                    configure_task=partial(configure_task, effective=effective),
+                    configure_task=partial(configure_task, effective=effective, permissions=msg.get("policy_permissions", {})),
                     reuse_runtime="exam" in owner.runtimes,
                 )
                 run.load_plugins("RoboRSIBench")
+                run.load_plugins("tool.planner")
                 session = run.sessions[run.instance_id]
                 task = session.task
                 run.plugin_manager.get("check.step").get(task.check.name).recheck_success(world_id=session.world_id)
@@ -390,7 +405,8 @@ def main():
                     )
                     nav_required.extend(f"sensor/{camera}/{k}" for k in ("pos_w", "quat_w_world", "intrinsic_matrices"))
 
-                required = [*step_subscriptions(public), *nav_required, *recording_keys,
+                required = [*(k for k in available if k.startswith("background/collision/")),
+                            *step_subscriptions(public), *nav_required, *recording_keys,
                             *(key for key in access["keys"] if not key.startswith("view/"))]
                 if "description" in public["fields"]:
                     required.extend(f"robot/{name}/embodiment" for name in robots

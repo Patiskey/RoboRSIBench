@@ -1,6 +1,0 @@
-# Default policy field permissions for the standalone campaign entries.
-policy:
-  observation:
-    sensors:
-      "*_camera": [rgb, depth, calibration]
-      scanner: [result]

@@ -29,6 +29,12 @@ def requested_steps(args):
     return length(args.get("qpos"))
 
 
+def validate_chassis_twist(values):
+    vx, wz = values
+    if vx != 0 and wz != 0:
+        raise ValueError("Chassis twist requires vx=0 for turning or wz=0 for straight motion")
+
+
 def native_action_types(joints, mobile):
     groups = {"joint": {"qpos": joints, "qvel": joints}}
     if mobile:
@@ -64,8 +70,6 @@ class ActionStream:
             raise ValueError("Expected a published action group")
         if "joint" in groups and ee_groups.intersection(groups):
             raise ValueError("Joint and EE commands cannot target the same frame")
-        if len({name.rpartition("/")[0] for name in groups}) > 1:
-            raise ValueError("An action stream targets one robot; send each robot's targets separately")
         streams = {}
         length = 0
         for name, group in groups.items():
@@ -125,6 +129,9 @@ class ActionStream:
                     )
             if kind == "twist" and mask and any(any(v != row[0] for v in row) for row in mask):
                 raise ValueError("Twist mask must select the whole chassis")
+            if kind == "twist" and name.rpartition("/")[2] == "chassis":
+                for row in rows:
+                    validate_chassis_twist(row)
             if name == "chassis" and kind == "pose":
                 rows = [list(row) for row in rows]
                 for i, row in enumerate(rows):
@@ -175,12 +182,9 @@ class ActionStream:
 
 def compatible_moves(moves, first_env):
     """A Runtime control frame supports one type per native group across all envs."""
-    admitted, types, robot = {}, {}, None
+    admitted, types = {}, {}
     for env in sorted(moves, key=lambda env: (env < first_env, env)):
         move = moves[env]
-        target = next(iter(move["groups"]), "").rpartition("/")[0]
-        if robot is not None and target != robot:
-            continue
         frame_types = {
             ("joint" if name.endswith("_ee") else name): ("qpos" if name.endswith("_ee") else group["action_type"])
             for name, group in move["groups"].items()
@@ -189,5 +193,4 @@ def compatible_moves(moves, first_env):
             continue
         types.update(frame_types)
         admitted[env] = move
-        robot = target
     return admitted

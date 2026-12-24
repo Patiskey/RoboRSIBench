@@ -10,7 +10,7 @@ from . import CONFIG_DIR
 
 def environment_templates(config, directory):
     result = {}
-    default_env = config.get("environment", "builtin:task_env")
+    default_env = config.get("environment", {})
     if isinstance(default_env, dict):
         result["inline:default"] = dict(default_env)
         config["environment"] = "inline:default"
@@ -73,7 +73,7 @@ def bind_environment(template, task, gpu, seeds):
 
 def task_environment(config, key):
     name = config["tasks"][key].get(
-        "environment", config.get("environment", "builtin:task_env")
+        "environment", config.get("environment", {})
     )
     return config["environments"][name]
 
@@ -96,7 +96,7 @@ def snapshot(config, plan):
         batches = (
             exam_batches(config)
             if node["phase"] == "exam"
-            else [[s] for s in config["practice_seeds"]]
+            else [[s] for s in config["playground_seeds"]]
         )
         for seeds in batches:
             if seed_key(seeds) not in variants:

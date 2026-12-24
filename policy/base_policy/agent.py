@@ -1,92 +1,89 @@
-"""Practice scores candidate procedures. Each exam seed plans from inherited experience."""
+"""A minimal Codex policy loaded from this directory by the exam runner."""
 
 import json
-from pathlib import Path
 
-import yaml
-
-from plugin.RoboRSIBench.policy.base_policy import BasePolicy
-
-STAGES = yaml.safe_load(Path(__file__).with_name("stages.yml").read_text(encoding="utf-8"))
+from plugin.RoboRSIBench.policy.base_policy import BasePolicy, ToolError
 
 
-def save(path, text):
-    pending = path.with_suffix(".tmp")
-    pending.write_text(text)
-    pending.replace(path)
+class SimplePolicy(BasePolicy):
+    """Read public observations and ask one Codex session for the next action."""
 
+    async def _end(self, status, *, frozen=False, reason=None):
+        settle = self.api.done if status == "done" else self.api.give_up
+        if self.api.phase == "exam":
+            return await settle(reason=reason)
+        if frozen:
+            return await self.submit(status, reason=reason)
+        attempt = (await settle(include_settled_attempt=True)).result
+        return await self.submit(status, generation=attempt["generation"], reason=reason)
 
-class Policy(BasePolicy):
-    def __init__(self, interface):
-        super().__init__(interface)
-        self.memory = Path("experience.json")
-        self.experience = (
-            json.loads(self.memory.read_text()) if self.memory.exists() else []
-        )
-        self.notes_file = Path("practice-notes.txt")
-        self.notes = self.notes_file.read_text() if self.notes_file.exists() else ""
-        self.plan = None
+    async def interact(self):
+        api = self.api
+        handle = (await api.model.open(agent="codex", role="policy", sandbox="read-only")).result
+        keys = ["exam/instruction", "exam/phase", "exam/step_budget", "exam/tools", "exam/prompts"]
+        views = {"view/description", f"robot/{api.robot_name}/qpos", "view/arms", "view/chassis"}
+        keys.extend(key for key in api.policy_available_keys if key in views or
+                    (key.startswith("sensor/") and key.endswith(("/rgb", "/result"))))
 
-    async def decide(self, observation, images):
-        if observation["phase"] == "practice":
-            return await self.practice(observation, images)
-        return await self.exam(observation, images)
-
-    async def practice(self, observation, images):
-        if self.plan is None:
-            proposal = await self.ask_model(
-                observation,
-                images,
-                purpose="role",
-                role_instructions=STAGES["practice"]["propose"],
-                experience=self.experience,
-                notes=self.notes,
+        previous, failures, review_ref = None, 0, None
+        while True:
+            response = await api.read(keys, encoded=True, ref=review_ref)
+            packet, images = response.result, response.attachments
+            state = {k: item.get("value", item) for k, item in packet["items"].items()}
+            messages = state["exam/prompts"]
+            if messages["task_includes_instruction"]:
+                state.pop("exam/instruction", None)
+            state["exam/prompts"] = {key: messages[key] for key in ("system", "task")}
+            frozen = review_ref is not None or state["exam/step_budget"]["remaining"] <= 0
+            prompt = (
+                'Return one JSON object. Declare {"status":"done"} only when public evidence '
+                'verifies the goal, or {"status":"give_up"} if you cannot complete it. '
             )
-            if proposal.strip() == "FINISH":
-                return {"tool": "finish", "args": {}}
-            self.plan = proposal
-        decision = await self.act(observation, images)
-        if isinstance(decision, dict) and isinstance(decision.get("notes"), str):
-            self.notes = decision["notes"]
-            save(self.notes_file, self.notes)
-        return decision
+            if frozen:
+                prompt += "Review this frozen frame. Only a declaration is allowed."
+            else:
+                prompt += (
+                    'To move, return {"action":{"qpos":[...],"steps":1}} or '
+                    '{"action":{"groups":{...}}}. Stay within the remaining step budget.'
+                )
+            try:
+                turn = (await api.model.coding(
+                    handle=handle, images=images, stop_on_finalizing=not frozen,
+                    prompt=prompt + "\n" + json.dumps({"observation": state, "previous": previous}, ensure_ascii=False),
+                )).result
+                if turn.get("returncode") != 0 or turn.get("timed_out"):
+                    raise RuntimeError("Codex failed to produce a decision")
+                decision = json.loads(turn["output"])
+                if not isinstance(decision, dict) or len(decision) != 1:
+                    raise ValueError("Expected one action or status")
+                if decision.get("status") in ("done", "give_up"):
+                    break
+                args = decision.get("action")
+                if frozen or not isinstance(args, dict) or set(args) - {"qpos", "groups", "valid_mask", "steps"}:
+                    raise ValueError("Invalid action or status")
+                receipt = (await api.action(**args)).result
+                previous = {"executed_steps": receipt["executed_steps"], "budget_after": receipt["budget_after"]}
+                failures = 0
+                continue
+            except ToolError as exc:
+                code = exc.reply["code"]
+                if code in ("STEP_LIMIT", "WALL_LIMIT"):
+                    if code == "WALL_LIMIT" and api.phase == "exam":
+                        return
+                    if api.phase == "playground" or not exc.reply.get("observation_ref"):
+                        return await self._end("give_up", frozen=True, reason="Budget exhausted")
+                    review_ref = exc.reply["observation_ref"]
+                    previous = {"code": code, "executed_steps": exc.reply.get("executed_steps")}
+                    continue
+                if code not in {"INVALID_REQUEST", "ACTION_REJECTED", "PLAN_FAILED"}:
+                    raise
+                previous = {"code": code, "error": str(exc)}
+            except (TypeError, ValueError) as exc:
+                previous = {"error": str(exc)}
+            failures += 1
+            if frozen or failures >= 3:
+                return await self._end("give_up", frozen=frozen, reason="Invalid model decision")
+        return await self._end(decision["status"], frozen=frozen)
 
-    def on_tool_result(self, observation, tool, args, result):
-        if observation["phase"] == "practice" and tool in ("done", "give_up", "reset"):
-            self.experience.append(
-                {"procedure": self.plan, "closed_by": tool, "score": result}
-            )
-            save(
-                self.memory,
-                json.dumps(self.experience, ensure_ascii=False, indent=2) + "\n",
-            )
-            self.plan = None
 
-    async def exam(self, observation, images):
-        if self.plan is None:
-            self.plan = await self.ask_model(
-                observation,
-                images,
-                purpose="role",
-                role_instructions=STAGES["exam"]["plan"],
-                experience=self.experience,
-                notes=self.notes,
-            )
-        return await self.act(observation, images)
-
-    async def act(self, observation, images):
-        return await self.ask_model(
-            observation,
-            images,
-            role_instructions=STAGES[observation["phase"]]["act"],
-            plan=self.plan,
-            previous_result=self.last_result,
-            notes=self.notes,
-        )
-
-    async def finalize(self):
-        # The fixed policy loads these files on the next node. Never rewrite its entrypoint.
-        if self.notes:
-            save(self.notes_file, self.notes)
-        if self.experience:
-            save(self.memory, json.dumps(self.experience, ensure_ascii=False, indent=2) + "\n")
+Policy = SimplePolicy

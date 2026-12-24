@@ -1,0 +1,3 @@
+protocol: zero-shot
+exam:
+  separate_seeds: true
