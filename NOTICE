@@ -60,3 +60,19 @@ project-wide open-source license ("A project-wide license has not yet been
 selected"). Verify or obtain an explicit upstream license before publicly
 redistributing builds that bundle or invoke upstream files.
 Pinned submodule: https://github.com/Einsia/EmbodiedEvo/tree/2c0c1a17a684744b5ea8f97022151e8cfba80230
+
+
+Fast-RUA
+
+Copyright (c) 2026 RobotEra / Fast-RUA Contributors. All rights reserved.
+
+This product includes software developed by the Fast-RUA (roboterax/Fast-RUA)
+contributors, licensed under the Apache License, Version 2.0.
+
+The RoboRSIBench Fast-RUA adapter pins roboterax/Fast-RUA (branch `main`) as a
+read-only Git submodule under policy/fast_rua/upstream and imports rua_harness
+(kernel.sandbox, vision.cameras, vision.rgbd, vision.sam3_client, vision.overlay,
+runtime.conversation, runtime.llm, benches.pose, robot.results) directly inside
+RoboRSIBench's policy process.
+Pinned submodule: https://github.com/roboterax/Fast-RUA/tree/5c2f02c3d39a2fb89b7c31e9df61e7ded58ababc
+See LICENSE-FAST-RUA.txt. The upstream repository is a separate Git submodule.

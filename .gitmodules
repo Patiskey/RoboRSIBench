@@ -13,3 +13,7 @@
 	path = policy/embodiedevo/upstream
 	url = https://github.com/Einsia/EmbodiedEvo.git
 	branch = main
+[submodule "policy/fast_rua/upstream"]
+	path = policy/fast_rua/upstream
+	url = https://github.com/roboterax/Fast-RUA.git
+	branch = main
