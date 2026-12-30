@@ -31,3 +31,18 @@ Referenced branches:
 - robodojo-behavior/native: https://github.com/robot-agent-exploration/rax/tree/16e75db0c849f834e8fb8fc13c63719f209c00e5
 - real/rainbow: https://github.com/robot-agent-exploration/rax/tree/36c926cac11c8cb6563b899f180b9b05f412fb3a
 See LICENSE-RAX.txt. The upstream repository is a separate Git submodule.
+
+
+RPent (Recursive Physical Agent)
+
+Copyright (c) 2026 The RPent Authors. All rights reserved.
+
+This product includes software and prompt templates developed by the RPent
+(RLinf/RPent) contributors, licensed under the Apache License, Version 2.0.
+
+The RoboRSIBench RPent adapter pins RLinf/RPent (branch `main`) as a read-only
+Git submodule under policy/rpent/upstream and imports rpent.tools, rpent.memory,
+rpent.session, rpent.spatial, rpent.prompt, rpent.planner.utils.http_mcp_server,
+and components.tools.rgbd directly inside RoboRSIBench's policy process.
+Pinned submodule: https://github.com/RLinf/RPent/tree/c2889077e36d47714245a81f04c0f5759c155001
+See LICENSE-RPENT.txt. The upstream repository is a separate Git submodule.

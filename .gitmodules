@@ -5,3 +5,7 @@
 	path = policy/rax/upstream
 	url = https://github.com/robot-agent-exploration/rax.git
 	branch = main
+[submodule "policy/rpent/upstream"]
+	path = policy/rpent/upstream
+	url = https://github.com/RLinf/RPent.git
+	branch = main
