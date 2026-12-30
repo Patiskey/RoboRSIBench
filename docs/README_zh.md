@@ -20,7 +20,7 @@ python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
 
-[Policy Library](policy-library/README.md) 收录各策略的接入与适配记录。运行 [ASPIRE](policy-library/aspire_zh.md) 前，请检出固定的上游版本并启动两项推理服务。
+[Policy Library](policy-library/README.md) 收录各策略的接入、上游出处与适配记录：[ASPIRE](policy-library/aspire_zh.md)、[RAX](policy-library/rax_zh.md)、[RPent](policy-library/rpent_zh.md)、[EmbodiedEvo](policy-library/embodiedevo_zh.md) 与 [Fast-RUA](policy-library/fast_rua_zh.md)。运行前请先初始化对应策略锁定的上游子模块，并按需启动本地推理服务。
 
 ## 2. 选择任务并预览计划
 
@@ -105,4 +105,4 @@ roborsibench resume --output "$trial/evaluation" --runtime-launcher "$launcher"
 
 [Apache 2.0 许可](../LICENSE) · [导航组件署名](../core/navigation/LICENSE-RobotAgentBench.txt)
 
-[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [NOTICE](../NOTICE) · [LICENSE](../LICENSE-ASPIRE.txt)
+[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [RAX](https://github.com/robot-agent-exploration/rax) · [RPent](https://github.com/RLinf/RPent) · [EmbodiedEvo](https://github.com/Einsia/EmbodiedEvo) · [Fast-RUA](https://github.com/roboterax/Fast-RUA) · [NOTICE](../NOTICE) · [LICENSE-ASPIRE](../LICENSE-ASPIRE.txt) · [LICENSE-RAX](../LICENSE-RAX.txt) · [LICENSE-RPENT](../LICENSE-RPENT.txt) · [LICENSE-FAST-RUA](../LICENSE-FAST-RUA.txt)

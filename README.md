@@ -20,7 +20,7 @@ python -m pip install -e '.[benchmark,datasets-hdf5]' -e ./plugin/RoboRSIBench
 roborsibench --help
 ```
 
-The [Policy Library](docs/policy-library/README.md) covers setup and platform changes for each policy. For [ASPIRE](docs/policy-library/aspire.md), initialize the pinned NVlabs submodule and start the two providers manually.
+The [Policy Library](docs/policy-library/README.md) covers setup, upstream references, and platform changes for each policy: [ASPIRE](docs/policy-library/aspire.md), [RAX](docs/policy-library/rax.md), [RPent](docs/policy-library/rpent.md), [EmbodiedEvo](docs/policy-library/embodiedevo.md), and [Fast-RUA](docs/policy-library/fast_rua.md). Initialize each policy's pinned upstream submodule (and start any required local GPU providers) before running.
 
 ## 2. Pick a task and preview the plan
 
@@ -105,4 +105,4 @@ roborsibench resume --output "$trial/evaluation" --runtime-launcher "$launcher"
 
 [Apache 2.0 license](LICENSE) · [Navigation attribution](core/navigation/LICENSE-RobotAgentBench.txt)
 
-[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [NOTICE](NOTICE) · [LICENSE](LICENSE-ASPIRE.txt)
+[NVlabs ASPIRE](https://github.com/NVlabs/ASPIRE) · [RAX](https://github.com/robot-agent-exploration/rax) · [RPent](https://github.com/RLinf/RPent) · [EmbodiedEvo](https://github.com/Einsia/EmbodiedEvo) · [Fast-RUA](https://github.com/roboterax/Fast-RUA) · [NOTICE](NOTICE) · [LICENSE-ASPIRE](LICENSE-ASPIRE.txt) · [LICENSE-RAX](LICENSE-RAX.txt) · [LICENSE-RPENT](LICENSE-RPENT.txt) · [LICENSE-FAST-RUA](LICENSE-FAST-RUA.txt)
