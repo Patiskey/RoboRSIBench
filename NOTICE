@@ -11,3 +11,23 @@ The RoboRSIBench ASPIRE adapter includes modified coordinator and worker
 instructions based on NVlabs/ASPIRE's BEHAVIOR iterative debugging workflow.
 Source: https://github.com/NVlabs/ASPIRE/tree/fa00f0ef2bc1d91d594b9aa502c22133c9f538f7
 See LICENSE-ASPIRE.txt. The upstream repository is a separate Git submodule.
+
+
+RAX (Robot Agent Exploration)
+
+Copyright (c) 2026 Robot Agent Exploration Contributors. All rights reserved.
+
+This product includes software and skill specifications developed by the RAX
+(robot-agent-exploration/rax) contributors, licensed under the Apache License,
+Version 2.0.
+
+The RoboRSIBench RAX adapter pins robot-agent-exploration/rax (branch `main`)
+as a read-only Git submodule under policy/rax/upstream for its 12 universal
+robot-agnostic skills, and adapts the controller Context/rehearsal contract
+from branch `robodojo-behavior/native` and the skill-library static validation
+protocol from branch `real/rainbow` into RoboRSIBench's in-process runtime.
+Pinned submodule: https://github.com/robot-agent-exploration/rax/tree/db744f5950582c7c301f249192c0ed3c76517dd8
+Referenced branches:
+- robodojo-behavior/native: https://github.com/robot-agent-exploration/rax/tree/16e75db0c849f834e8fb8fc13c63719f209c00e5
+- real/rainbow: https://github.com/robot-agent-exploration/rax/tree/36c926cac11c8cb6563b899f180b9b05f412fb3a
+See LICENSE-RAX.txt. The upstream repository is a separate Git submodule.

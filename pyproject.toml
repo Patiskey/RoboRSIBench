@@ -11,6 +11,13 @@ dependencies = ["roboevolve[benchmark]>=0.2,<0.3", "av>=15,<16"]
 
 [project.optional-dependencies]
 aspire = ["requests>=2.32"]
+rax = [
+    "mcp>=1.9",
+    "uvicorn>=0.34",
+    "httpx>=0.27",
+    "scipy>=1.13",
+    "opencv-python-headless>=4.10",
+]
 
 [project.entry-points."roboevolve.benchmark"]
 "plugin.RoboRSIBench" = "plugin.RoboRSIBench"
@@ -25,4 +32,4 @@ include-package-data = false
 packages = ["plugin.RoboRSIBench", "plugin.RoboRSIBench.core", "plugin.RoboRSIBench.core.config", "plugin.RoboRSIBench.core.exam", "plugin.RoboRSIBench.core.interface", "plugin.RoboRSIBench.core.logger", "plugin.RoboRSIBench.core.navigation", "plugin.RoboRSIBench.core.prompts", "plugin.RoboRSIBench.core.workspace", "plugin.RoboRSIBench.policy", "plugin.RoboRSIBench.policy.base_policy", "plugin.RoboRSIBench.script"]
 
 [tool.setuptools.package-data]
-"plugin.RoboRSIBench" = ["core/navigation/LICENSE-RobotAgentBench.txt", "script/*.sh", "config/**/*.md", "config/**/*.yml", "config/**/*.json", "policy/aspire/*.py", "policy/aspire/*.json", "policy/aspire/aspire_runtime/*.py", "policy/aspire/prompts/*.md", "policy/aspire/services/*.py", "policy/aspire/services/*.sh"]
+"plugin.RoboRSIBench" = ["core/navigation/LICENSE-RobotAgentBench.txt", "script/*.sh", "config/**/*.md", "config/**/*.yml", "config/**/*.json", "policy/aspire/*.py", "policy/aspire/*.json", "policy/aspire/aspire_runtime/*.py", "policy/aspire/prompts/*.md", "policy/aspire/services/*.py", "policy/aspire/services/*.sh", "policy/rax/*.py", "policy/rax/rax_runtime/*.py", "policy/rax/prompts/*.md"]

@@ -1,3 +1,7 @@
 [submodule "policy/aspire/upstream"]
 	path = policy/aspire/upstream
 	url = https://github.com/NVlabs/ASPIRE.git
+[submodule "policy/rax/upstream"]
+	path = policy/rax/upstream
+	url = https://github.com/robot-agent-exploration/rax.git
+	branch = main
