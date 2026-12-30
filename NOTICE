@@ -46,3 +46,17 @@ rpent.session, rpent.spatial, rpent.prompt, rpent.planner.utils.http_mcp_server,
 and components.tools.rgbd directly inside RoboRSIBench's policy process.
 Pinned submodule: https://github.com/RLinf/RPent/tree/c2889077e36d47714245a81f04c0f5759c155001
 See LICENSE-RPENT.txt. The upstream repository is a separate Git submodule.
+
+
+EmbodiedEvo
+
+This integration references Einsia/EmbodiedEvo (arXiv:2610.18867v2) solely via
+an external Git submodule pointer under policy/embodiedevo/upstream without
+copying upstream source into this repository's history.
+
+UPSTREAM LICENSE NOTICE: As of pinned commit
+2c0c1a17a684744b5ea8f97022151e8cfba80230, Einsia/EmbodiedEvo has not selected a
+project-wide open-source license ("A project-wide license has not yet been
+selected"). Verify or obtain an explicit upstream license before publicly
+redistributing builds that bundle or invoke upstream files.
+Pinned submodule: https://github.com/Einsia/EmbodiedEvo/tree/2c0c1a17a684744b5ea8f97022151e8cfba80230

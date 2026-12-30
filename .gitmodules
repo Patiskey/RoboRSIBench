@@ -9,3 +9,7 @@
 	path = policy/rpent/upstream
 	url = https://github.com/RLinf/RPent.git
 	branch = main
+[submodule "policy/embodiedevo/upstream"]
+	path = policy/embodiedevo/upstream
+	url = https://github.com/Einsia/EmbodiedEvo.git
+	branch = main
